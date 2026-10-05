@@ -70,7 +70,6 @@ Two NetCDF files derived from the GEOS-5 Nature Run (G5NR), on a 0.5Â° latitudeâ
 | `g5nr_0.5deg_met3_global_66.5_20050718-20051001_3months.nc4` | LWTUP (top-of-atmosphere upwelling longwave radiation) and PRECTOT (total precipitation) | 975 MB |
 | `g5nr_0.5deg_const_area_GLOBAL_66.5.nc4` | the grid (latitudes and longitudes); cell areas are computed from the latitude in `src/area.py` | small |
 
-**TODO (before release):** where to download the files (Zenodo DOI), and how they were made from the native G5NR output.
 
 Put the files anywhere and give their absolute paths in `.env`.
 
