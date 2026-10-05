@@ -1,0 +1,124 @@
+"""Stage 2 -- temporal association and edge labels (src/stage2.py).
+
+Storms at two consecutive times are given as sets of grid-cell indices with known
+cell areas, so IoU and directional overlap can be worked out by hand:
+  IoU(p, c) = A(p and c) / A(p or c)        Overlap(p -> c) = A(p and c) / A(c)
+Rules: for each child, the parent with the highest IoU gets a persistence edge if that
+IoU > 0.50; a parent with overlap > 0.07 into two or more children is a Split; a child
+receiving overlap > 0.07 from two or more parents is Merged; an edge that is both is
+Split+Merged; split/merge take precedence over persistence.
+Persistence edges are stored as "Unchanged", or "Varied in Size" when the relative
+area change |Ac - Ap| / Ap exceeds size_thresh (0.20).
+"""
+import math
+from datetime import datetime, timedelta
+
+import numpy as np
+import pytest
+
+from src.stage2 import chunk_list, compute_edges, compute_matrices
+
+T0 = datetime(2005, 7, 18, 12, 0)
+T1 = T0 + timedelta(hours=1)
+RULES = dict(iou_thresh=0.50, overlap_thresh=0.07, size_thresh=0.20)
+
+
+def storm(name, cells, t, cx=0.0, cy=0.0, sid=1):
+    return {"app_id": name, "id": sid, "cells": list(cells), "time": t, "cx": cx, "cy": cy}
+
+
+def edges(parents, children, weights):
+    out = compute_edges(parents, children, "t0", "t1", np.asarray(weights, dtype=float), **RULES)
+    return {(e["p_appid"], e["c_appid"]): e for e in out}
+
+
+def test_iou_and_overlap_use_cell_areas():
+    w = [1, 1, 1, 1, 2]                                     # cell 4 counts double
+    iou, ov, pa, ca = compute_matrices([storm("p", [0, 1, 2, 3], T0)], [storm("c", [2, 3, 4], T1)], np.array(w, float))
+    assert pa[0] == 4 and ca[0] == 4                        # 1+1+1+1 and 1+1+2
+    assert iou[0, 0] == pytest.approx(2 / 6)                # shared 2, union 4 + 4 - 2
+    assert ov[0, 0] == pytest.approx(2 / 4)                 # shared 2 of the child's 4
+
+
+def test_no_storms_gives_no_edges():
+    assert compute_edges([], [storm("c", [0], T1)], "t0", "t1", np.ones(5), **RULES) == []
+
+
+def test_high_iou_same_size_is_persistence_unchanged():
+    e = edges([storm("p", range(0, 10), T0)], [storm("c", range(2, 12), T1)], np.ones(20))
+    assert list(e) == [("p", "c")]
+    assert e[("p", "c")]["type"] == "Unchanged"
+    assert e[("p", "c")]["iou"] == pytest.approx(8 / 12)
+    assert e[("p", "c")]["da"] == pytest.approx(0.0)
+
+
+def test_high_iou_with_area_change_above_20_percent_is_varied_in_size():
+    e = edges([storm("p", range(0, 10), T0)], [storm("c", range(0, 13), T1)], np.ones(20))
+    assert e[("p", "c")]["type"] == "Varied in Size"
+    assert e[("p", "c")]["da"] == pytest.approx(0.3)        # |13 - 10| / 10
+
+
+def test_area_change_of_exactly_20_percent_is_unchanged():
+    e = edges([storm("p", range(0, 10), T0)], [storm("c", range(0, 12), T1)], np.ones(20))
+    assert e[("p", "c")]["type"] == "Unchanged"             # 0.20 is not > 0.20
+
+
+def test_iou_of_exactly_0_5_makes_no_persistence_edge():
+    # Child = half of the parent: IoU = 0.5 (not > 0.5); one child only, so no split either.
+    assert edges([storm("p", range(0, 4), T0)], [storm("c", range(0, 2), T1)], np.ones(10)) == {}
+
+
+def test_parent_into_two_children_is_a_split():
+    e = edges([storm("p", range(0, 20), T0)],
+              [storm("a", range(0, 10), T1, sid=1), storm("b", range(10, 20), T1, sid=2)], np.ones(20))
+    assert {k: v["type"] for k, v in e.items()} == {("p", "a"): "Split", ("p", "b"): "Split"}
+
+
+def test_split_takes_precedence_over_persistence():
+    # Child a alone would be a persistence edge (IoU 14/20 = 0.7), but p also overlaps b.
+    e = edges([storm("p", range(0, 20), T0)],
+              [storm("a", range(0, 14), T1, sid=1), storm("b", range(14, 20), T1, sid=2)], np.ones(20))
+    assert e[("p", "a")]["type"] == "Split" and e[("p", "b")]["type"] == "Split"
+
+
+def test_two_parents_into_one_child_is_a_merge():
+    e = edges([storm("p", range(0, 10), T0, sid=1), storm("q", range(10, 20), T0, sid=2)],
+              [storm("c", range(0, 20), T1)], np.ones(20))
+    assert {k: v["type"] for k, v in e.items()} == {("p", "c"): "Merged", ("q", "c"): "Merged"}
+
+
+def test_split_child_that_also_receives_a_merge_is_split_plus_merged():
+    # p splits into a and b; q also overlaps b.
+    e = edges([storm("p", range(0, 20), T0, sid=1), storm("q", range(20, 30), T0, sid=2)],
+              [storm("a", range(0, 10), T1, sid=1), storm("b", range(10, 30), T1, sid=2)], np.ones(30))
+    assert {k: v["type"] for k, v in e.items()} == {
+        ("p", "a"): "Split", ("p", "b"): "Split+Merged", ("q", "b"): "Merged"}
+
+
+def overlap_case(weight_of_shared_cell):
+    # Parent p = cells 0-8 (area 1 each) + cell 9; child a = cells 0-2 (overlap 1.0);
+    # child b = cells 9-12 with total area exactly 100, so overlap(p -> b) = weight_of_shared_cell / 100.
+    w = np.ones(13)
+    w[9] = weight_of_shared_cell
+    w[10], w[11], w[12] = 100 - weight_of_shared_cell - 62, 31, 31
+    return edges([storm("p", range(0, 10), T0)],
+                 [storm("a", range(0, 3), T1, sid=1), storm("b", range(9, 13), T1, sid=2)], w)
+
+
+def test_overlap_of_exactly_0_07_does_not_count():
+    assert overlap_case(7.0) == {}                          # only a clears 0.07, so no split
+
+
+def test_overlap_just_above_0_07_makes_a_split():
+    e = overlap_case(7.5)
+    assert {k: v["type"] for k, v in e.items()} == {("p", "a"): "Split", ("p", "b"): "Split"}
+    assert e[("p", "b")]["overlap"] == pytest.approx(0.075)
+
+
+def test_edge_velocity_is_centroid_distance_per_hour():
+    e = edges([storm("p", range(0, 10), T0, cx=0.0, cy=0.0)], [storm("c", range(1, 11), T1, cx=0.0, cy=1.0)], np.ones(20))
+    assert e[("p", "c")]["v"] == pytest.approx(6371.0 * math.pi / 180)    # 1 degree of latitude in 1 hour
+
+
+def test_chunk_list():
+    assert chunk_list(list(range(5)), 2) == [[0, 1], [2, 3], [4]]

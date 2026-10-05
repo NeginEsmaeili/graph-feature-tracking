@@ -1,0 +1,119 @@
+"""Reference check: rebuild the whole graph and compare it with a reference graph.
+
+rebuild_graph()   runs Stages 1-3 (the production run_stage1/2/3) into a scratch
+                  database, recreated empty first
+compare_graphs()  compares two databases storm by storm and edge by edge, every
+                  property (read only)
+
+After a code change, an IDENTICAL result shows the change did not alter the graph.
+Readers with Neo4j and the G5NR data can use it to confirm they get the same graph
+as the reference.
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from typing import TYPE_CHECKING
+
+from neo4j import GraphDatabase, READ_ACCESS
+
+from src.stage1 import run_stage1
+from src.stage2 import run_stage2
+from src.stage3 import run_stage3
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from neo4j import Driver
+
+
+def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
+                  database: str, protected_databases: list[str], recreate_database: bool,
+                  stage1_settings: dict, stage2_settings: dict, stage3_settings: dict) -> dict[str, float]:
+    """Builds the whole graph from start to end into `database` with Stages 1-3 and returns
+    the time of each stage (s). With recreate_database, the database is first dropped and
+    created empty, so index creation is tested from scratch too (needs a Neo4j edition with
+    multiple databases, e.g. Neo4j Desktop). Refuses any name in protected_databases.
+    stageN_settings: everything run_stageN needs besides the connection."""
+    if database in protected_databases:
+        raise ValueError(f"Refusing to rebuild {database!r}: it is protected {sorted(protected_databases)}. "
+                         "Use a scratch database.")
+    conn = dict(neo4j_uri=neo4j_uri, neo4j_user=neo4j_user, neo4j_password=neo4j_password, database=database)
+
+    if recreate_database:
+        driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+        try:
+            with driver.session(database="system") as s:
+                s.run(f"DROP DATABASE {database} IF EXISTS WAIT").consume()
+                s.run(f"CREATE DATABASE {database} WAIT").consume()
+        finally:
+            driver.close()
+        print(f"{database}: recreated empty.")
+
+    times = {}
+    for label, run in (("Stage 1", lambda: run_stage1(start, end, **conn, **stage1_settings)),
+                       ("Stage 2", lambda: run_stage2(start, end, **conn, **stage2_settings)),
+                       ("Stage 3", lambda: run_stage3(**conn, **stage3_settings))):
+        print(f"\n######## {label} ########")
+        t0 = time.time()
+        run()
+        times[label] = time.time() - t0
+
+    print("\nRebuild times:", {k: round(v, 1) for k, v in times.items()}, f"| total {sum(times.values()):.1f} s")
+    return times
+
+
+def _read_graph_properties(driver: Driver, database: str) -> tuple[dict[str, dict], dict[tuple[str, str], dict]]:
+    """{app_id: node properties} and {(parent app_id, child app_id): edge properties}."""
+    with driver.session(database=database, default_access_mode=READ_ACCESS) as s:
+        nodes = {r["k"]: r["p"] for r in s.run(
+            "MATCH (n:ClusterRaw) RETURN n.app_id AS k, properties(n) AS p")}
+        edges = {(r["a"], r["b"]): r["p"] for r in s.run(
+            "MATCH (p:ClusterRaw)-[e:EVOLVES_TO]->(c:ClusterRaw) "
+            "RETURN p.app_id AS a, c.app_id AS b, properties(e) AS p")}
+    return nodes, edges
+
+
+def _same(x: object, y: object) -> bool:
+    """Equal, counting two NaN values as equal."""
+    return (isinstance(x, float) and isinstance(y, float) and math.isnan(x) and math.isnan(y)) or x == y
+
+
+def _differences(new: dict, ref: dict) -> tuple[int, int, dict[str, int]]:
+    """Keys only in new, keys only in ref, and per property the number of shared keys where it differs."""
+    only_new, only_ref = new.keys() - ref.keys(), ref.keys() - new.keys()
+    prop = Counter()
+    for k in new.keys() & ref.keys():
+        for p in new[k].keys() | ref[k].keys():
+            if not _same(new[k].get(p), ref[k].get(p)):
+                prop[p] += 1
+    return len(only_new), len(only_ref), dict(prop)
+
+
+def compare_graphs(new_db: str, reference_db: str, *, neo4j_uri: str, neo4j_user: str,
+                   neo4j_password: str) -> bool:
+    """Compares every storm object (by app_id) and every edge (by parent and child app_id),
+    with all their properties, between new_db and reference_db. Read only. Prints a report
+    and returns True if the two graphs are identical."""
+    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    try:
+        new_nodes, new_edges = _read_graph_properties(driver, new_db)
+        ref_nodes, ref_edges = _read_graph_properties(driver, reference_db)
+    finally:
+        driver.close()
+
+    lineages = lambda nodes: len({p.get("Root_ID") for p in nodes.values()} - {None})
+    print(f"lineages: {new_db}={lineages(new_nodes)}  {reference_db}={lineages(ref_nodes)}")
+
+    identical = True
+    for kind, new, ref in (("nodes", new_nodes, ref_nodes), ("edges", new_edges, ref_edges)):
+        only_new, only_ref, prop = _differences(new, ref)
+        print(f"{kind}: {new_db}={len(new)}  {reference_db}={len(ref)}  "
+              f"only in {new_db}={only_new}  only in {reference_db}={only_ref}")
+        print(f"   properties that differ on matching {kind}: {prop if prop else 'none'}")
+        identical = identical and not (only_new or only_ref or prop)
+
+    print("\nRESULT:", f"{new_db} is IDENTICAL to {reference_db}" if identical
+          else f"{new_db} DIFFERS from {reference_db} -- see above")
+    return identical

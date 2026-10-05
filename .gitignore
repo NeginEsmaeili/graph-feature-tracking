@@ -1,0 +1,16 @@
+# Not ready yet - will be added later
+OSSE Validation by Visualization .ipynb
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Downloaded/generated data (not project code)
+*.bsp
+# Tables and figures made by the notebooks (e.g. outputs/osse/); recreate them by running the notebooks
+outputs/
+
+# Personal config (Phase 1)
+.env

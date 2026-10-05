@@ -1,0 +1,142 @@
+"""Sampling OSSE -- counting and summaries (src/osse.py).
+
+Known answers from the OSSE rules: a storm object is observed when its centroid lies
+in a swath drawn for its own graph-node hour; a lineage is observed when at least one
+of its storm objects is; fractions are observed / total; per LTAN, the mean and
+standard error are taken over the true-anomaly samples.
+TAT-C's own swath drawing is not tested here (it needs TAT-C's orbit model).
+Skipped when TAT-C is not installed (pip install -e ".[osse]").
+"""
+from datetime import datetime, time, timedelta
+
+import pandas as pd
+import pytest
+
+pytest.importorskip("tatc")
+import geopandas as gpd                                   # noqa: E402
+from shapely.geometry import box                          # noqa: E402
+
+from src.osse import (                                    # noqa: E402
+    build_sample_times_for_node_interval, compute_stats_by_ltan, compute_truth_lineage_table,
+    filter_long_lived_lineages, format_ltan_minutes, get_node_interval, lineage_age_points,
+    ltan_minutes_to_time_obj, make_truth_geodataframe, observed_nodes_for_design, shifted_hour,
+    summarize_design, truth_subset_summary,
+)
+
+T = pd.Timestamp("2005-07-18 12:00", tz="UTC")
+
+
+def storms(rows):
+    """rows: (app_id, Root_ID, time 'HH:MM' on 2005-07-18, lon, lat, relative_age)."""
+    df = pd.DataFrame(rows, columns=["app_id", "Root_ID", "hhmm", "lon", "lat", "relative_age"])
+    df["time"] = "2005-07-18 " + df["hhmm"]
+    df["time_dt"] = pd.to_datetime(df["time"], utc=True)
+    df["time_key"] = df["time_dt"].dt.strftime("%Y-%m-%d %H:%M")
+    return df.drop(columns="hhmm")
+
+
+TRUTH = storms([
+    ("s1", "1", "12:00", 0.5, 0.5, 0.0),     # inside swath A, same hour  -> observed
+    ("s2", "1", "13:00", 0.5, 0.5, 1.0),     # inside swath A's area, but no swath there at 13:00
+    ("s3", "2", "12:00", 5.0, 5.0, 0.0),     # inside swath B's area, but B is drawn at 13:00
+    ("s4", "3", "13:00", 9.0, 9.0, 0.0),     # outside every swath
+    ("s5", "4", "12:00", 1.0, 0.5, 0.0),     # exactly on swath A's edge
+])
+SWATHS = gpd.GeoDataFrame(
+    {"node_time_key": ["2005-07-18 12:00", "2005-07-18 13:00"]},
+    geometry=[box(0, 0, 1, 1), box(4, 4, 6, 6)], crs="EPSG:4326",
+)
+
+
+def test_ltan_labels_and_times():
+    assert format_ltan_minutes(0) == "00:00"
+    assert format_ltan_minutes(790) == "13:10"
+    assert format_ltan_minutes(1430) == "23:50"
+    assert format_ltan_minutes(1500) == "01:00"            # wraps past midnight
+    assert ltan_minutes_to_time_obj(790) == time(13, 10)
+
+
+def test_node_interval_forward_and_centered():
+    assert get_node_interval(T, node_interval_hours=1, node_window_mode="forward") == (T, T + pd.Timedelta(hours=1))
+    assert get_node_interval(T, node_interval_hours=1, node_window_mode="centered") == (
+        T - pd.Timedelta(minutes=30), T + pd.Timedelta(minutes=30))
+    assert get_node_interval(datetime(2005, 7, 18, 12, 0), node_interval_hours=1,
+                             node_window_mode="forward")[0] == T           # times without a zone are UTC
+    with pytest.raises(ValueError):
+        get_node_interval(T, node_interval_hours=1, node_window_mode="backward")
+
+
+def test_one_hour_sampled_every_30_seconds_is_120_samples():
+    s = build_sample_times_for_node_interval(T, node_interval_hours=1, node_window_mode="forward",
+                                             obs_sample_step_seconds=30)
+    assert len(s) == 120
+    assert s[0] == T and s[-1] == T + pd.Timedelta(minutes=59, seconds=30)
+
+
+def test_storm_is_observed_only_inside_a_swath_of_its_own_hour():
+    observed = observed_nodes_for_design(make_truth_geodataframe(TRUTH), SWATHS)
+    assert sorted(observed["app_id"]) == ["s1", "s5"]      # s5: on the edge counts as inside
+
+
+def test_no_swaths_means_nothing_observed():
+    empty = SWATHS.iloc[0:0]
+    assert observed_nodes_for_design(make_truth_geodataframe(TRUTH), empty).empty
+
+
+def test_design_summary_fractions_and_first_observed_age():
+    observed = TRUTH[TRUTH["app_id"].isin(["s2", "s3"])]
+    row = summarize_design(780, 45, TRUTH, observed)
+    assert (row["true_nodes"], row["observed_nodes"]) == (5, 2)
+    assert row["node_observation_fraction"] == pytest.approx(2 / 5)
+    assert (row["true_lineages"], row["observed_lineages"]) == (4, 2)
+    assert row["lineage_observation_fraction"] == pytest.approx(2 / 4)
+    # first observed storm of lineage 1 is s2 (relative age 1.0); of lineage 2, s3 (0.0)
+    assert row["mean_first_observed_relative_age"] == pytest.approx(0.5)
+    assert row["LTAN_label"] == "13:00"
+
+
+def test_truth_lineage_table():
+    t = compute_truth_lineage_table(TRUTH).set_index("Root_ID")
+    assert t.loc["1", "lineage_node_count"] == 2
+    assert t.loc["1", "lineage_lifetime_hours"] == pytest.approx(1.0)       # 12:00 to 13:00
+    assert t.loc["2", "lineage_lifetime_hours"] == pytest.approx(0.0)
+
+
+def test_long_lived_lineages_have_at_least_the_minimum_number_of_storms():
+    truth_l = pd.DataFrame({"Root_ID": ["1", "2", "3"], "lineage_node_count": [1, 2, 3]})
+    observed_l = pd.DataFrame({"Root_ID": ["1", "3"]})
+    t, o = filter_long_lived_lineages(truth_l, observed_l, min_node_count=2)
+    assert list(t["Root_ID"]) == ["2", "3"] and list(o["Root_ID"]) == ["3"]
+
+
+def test_subset_summary_numbers():
+    lineages = pd.DataFrame({"lineage_node_count": [1, 1, 2, 6], "lineage_lifetime_hours": [0.0, 0.0, 1.0, 5.0]})
+    s = truth_subset_summary(pd.DataFrame({"app_id": range(10)}), lineages, n_edges=7)
+    assert s["storm objects"] == 10 and s["temporal edges (both storms in subset)"] == 7 and s["lineages"] == 4
+    assert s["single-node lineages"] == "2 (50.0%)" and s["multi-node lineages"] == "2 (50.0%)"
+    assert s["  with 2-5 nodes"] == 1 and s["  with 6 or more nodes"] == 1
+    assert s["multi-node lineage lifetime"] == "median 180 min, mean 180 min, max 300 min"
+
+
+def test_per_ltan_mean_standard_error_and_true_anomaly_zero():
+    summary = pd.DataFrame({
+        "LTAN_min": [780] * 4, "true_anomaly_deg": [0.0, 90.0, 180.0, 270.0],
+        "node_observation_fraction": [0.1, 0.2, 0.3, 0.4], "lineage_observation_fraction": [0.2, 0.2, 0.2, 0.2],
+        "observed_nodes": [1, 2, 3, 4], "observed_lineages": [2, 2, 2, 2],
+    })
+    (row,) = compute_stats_by_ltan(summary).to_dict("records")
+    sd = (((0.1 - 0.25) ** 2 + (0.2 - 0.25) ** 2 + (0.3 - 0.25) ** 2 + (0.4 - 0.25) ** 2) / 3) ** 0.5
+    assert row["n_true_anomaly_samples"] == 4
+    assert row["node_fraction_mean"] == pytest.approx(0.25)
+    assert row["node_fraction_std"] == pytest.approx(sd)
+    assert row["node_fraction_sem"] == pytest.approx(sd / 2)                 # sd / sqrt(4)
+    assert row["lineage_fraction_sem"] == pytest.approx(0.0)
+    assert row["ta0_node_fraction"] == pytest.approx(0.1)
+    assert row["ta0_minus_mean_node_fraction_percent_points"] == pytest.approx(-15.0)
+
+
+def test_figure_3_time_axis_starts_at_18_utc():
+    assert list(shifted_hour([18.0, 0.0, 6.0, 12.0, 17.5])) == [0.0, 6.0, 12.0, 18.0, 23.5]
+    pts = lineage_age_points(pd.DataFrame({
+        "Root_ID": ["1", "1"], "time": ["2005-07-18 18:00", "2005-07-19 00:30"], "absolute_age_min": [0.0, 390.0]}))
+    assert list(pts["plot_hour"]) == [0.0, 6.5] and list(pts["age_min"]) == [0.0, 390.0]

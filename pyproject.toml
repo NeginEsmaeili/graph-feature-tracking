@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gft"
+version = "0.1.0"
+description = "GFT: a reusable graph-based framework for tracking evolving geophysical features over time, demonstrated on convective storm clusters."
+requires-python = ">=3.9"
+dependencies = [
+    "neo4j",
+    "numpy",
+    "pandas",
+    "scipy",
+    "shapely",
+    "geopandas",
+    "networkx",
+    "joblib",
+    "xarray",
+    "matplotlib",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+# Sampling OSSE (scripts/OSSE.ipynb, src/osse.py): install with  pip install -e ".[osse]"
+# TAT-C pinned to the exact commit the paper's OSSE results were made with (reports
+# itself as version 3.1.3; not a PyPI release -- PyPI has 3.2.0 and later).
+osse = [
+    "tatc @ git+https://github.com/code-lab-org/tatc@2d3787b3019b19481e0a3549f36011d1f9342e3a",
+]
+
+[tool.setuptools]
+packages = ["src"]
+
+# Unit tests: pip install -e ".[dev]" (add ",osse" for the OSSE tests), then run  pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
