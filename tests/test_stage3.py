@@ -89,31 +89,71 @@ def test_merge_tie_on_start_time_takes_the_lowest_root_id():
     assert gid["m"] == "10-2"           # Global_IDs joined in text order (the paper does not specify an order)
 
 
+# The split / merge / split+merge sequence of the paper's Figure 2 (Root 11 there,
+# with "432" merging in); here the two lineages are numbered 1 and 2.
+FIG2_NODES = {
+    "a": (0, 0.0, 0.0),            # lineage 1 starts
+    "b": (1, 0.0, 0.0),
+    "e": (1, 5.0, 0.0),            # lineage 2 starts (later)
+    "c": (2, 0.0, 0.5),            # nearer split child of b
+    "x": (2, 1.0, 1.0),            # farther split child of b, also merged with e
+    "f": (3, 0.0, 0.6),            # c splits into f (nearest), g, h (farthest);
+    "g": (3, 0.0, 1.0),            # h also receives x
+    "h": (3, 0.0, 2.0),
+    "f2": (4, 0.0, 0.6),
+}
+FIG2_EDGES = [
+    ("a", "b", "Unchanged"),
+    ("b", "c", "Split"), ("b", "x", "Split+Merged"), ("e", "x", "Merged"),
+    ("c", "f", "Split"), ("c", "g", "Split"), ("c", "h", "Split+Merged"), ("x", "h", "Merged"),
+    ("f", "f2", "Unchanged"),
+]
+
+
 def test_paper_figure_2_pattern():
-    # The split / merge / split+merge sequence of the paper's Figure 2 (Root 11 there,
-    # with "432" merging in); here the two lineages are numbered 1 and 2.
-    nodes = {
-        "a": (0, 0.0, 0.0),            # lineage 1 starts
-        "b": (1, 0.0, 0.0),
-        "e": (1, 5.0, 0.0),            # lineage 2 starts (later)
-        "c": (2, 0.0, 0.5),            # nearer split child of b
-        "x": (2, 1.0, 1.0),            # farther split child of b, also merged with e
-        "f": (3, 0.0, 0.6),            # c splits into f (nearest), g, h (farthest);
-        "g": (3, 0.0, 1.0),            # h also receives x
-        "h": (3, 0.0, 2.0),
-        "f2": (4, 0.0, 0.6),
-    }
-    edges = [
-        ("a", "b", "Unchanged"),
-        ("b", "c", "Split"), ("b", "x", "Split+Merged"), ("e", "x", "Merged"),
-        ("c", "f", "Split"), ("c", "g", "Split"), ("c", "h", "Split+Merged"), ("x", "h", "Merged"),
-        ("f", "f2", "Unchanged"),
-    ]
-    gid, rid = labels(nodes, edges)
+    gid, rid = labels(FIG2_NODES, FIG2_EDGES)
     assert gid == {"a": "1", "b": "1", "e": "2", "c": "1A", "x": "1B-2",
                    "f": "1AA", "g": "1AB", "h": "1AC-1B-2", "f2": "1AA"}
     assert rid == {"a": "1", "b": "1", "e": "2", "c": "1", "x": "1",
                    "f": "1", "g": "1", "h": "1", "f2": "1"}
+
+
+def test_switching_global_id_off_keeps_the_root_ids():
+    # write_global_id=False in Stage 3: same Root_IDs, no Global_ID text built.
+    g = graph(FIG2_NODES, FIG2_EDGES)
+    _, rid_on, _ = assign_lineage(g)
+    gid_off, rid_off, _ = assign_lineage(g, global_ids=False)
+    assert rid_off == rid_on
+    assert gid_off == {}
+
+
+def figure_2_part(keep):
+    # the storms in `keep` (with every ancestor) and only the edges into them -- but each
+    # kept storm's complete list of children, since split suffixes need all siblings
+    full = graph(FIG2_NODES, FIG2_EDGES)
+    part = graph({n: FIG2_NODES[n] for n in keep}, [e for e in FIG2_EDGES if e[1] in keep])
+    for p in keep:
+        part["children"][p] = list(full["children"].get(p, []))
+    part["cx"].update(full["cx"])
+    part["cy"].update(full["cy"])
+    return part
+
+
+def test_labels_rebuilt_from_stored_root_ids_match_stage_3():
+    # How the lineage figure labels storms when Global_ID is not stored: storm "h" and its
+    # ancestors only, lineage starts labelled by their stored Root_ID.
+    full_gid, full_rid = labels(FIG2_NODES, FIG2_EDGES)
+    keep = ["a", "b", "e", "c", "x", "h"]
+    gid, rid, _ = assign_lineage(figure_2_part(keep), root_labels={n: full_rid[n] for n in keep})
+    assert gid == {n: full_gid[n] for n in keep}
+    assert rid == {n: full_rid[n] for n in keep}
+
+
+def test_stored_root_ids_name_the_lineage_starts():
+    # With stored Root_IDs 11 and 432 the same pattern gives the paper's own label.
+    keep = ["a", "b", "e", "c", "x", "h"]
+    gid, rid, _ = assign_lineage(figure_2_part(keep), root_labels={"a": "11", "e": "432"})
+    assert gid["h"] == "11AC-11B-432" and rid["h"] == "11"
 
 
 def test_root_number_of_a_label():

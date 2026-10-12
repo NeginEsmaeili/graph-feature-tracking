@@ -110,6 +110,7 @@ Notes:
 - **Experiment 1** compares the full graph with an empty database and a nodes-only database (Stage 1 only) to split the size on disk into node and edge storage; its comparison-databases cell creates those two once. Each stage's lookup index counts with the stage that creates it.
 - **OSSE.** Step 1 exports the Southwest storms and prints the subset numbers the paper reports; Step 2 runs all 1,152 satellite designs (144 LTANs × 8 true anomalies). The observability ranges in the text are the minimum and maximum over LTANs of `node_fraction_mean` and `lineage_fraction_mean` in `stats_by_ltan_true_anomaly.csv`. All settings (region, orbit, swath, sampling) are in the notebook's Settings cell.
 - **Outputs.** The OSSE writes about 1 MB of tables and figures to `outputs/`, which is ignored by Git; `SAVE_DETAILED_TABLES = True` adds four per-design tables (about 10 MB). The other notebooks show their tables and figures in the notebook; the lineage figure is also saved to `GFT_FIGURES_DIR`.
+- **Long or busy datasets (Stage 3).** A merge joins the parents' `Global_ID`s, so a label doubles each time branches of a lineage split and merge again; on long or busy datasets it can become too long to store (one week of full-resolution G5NR: ~80 million characters for one storm). For such data, run Stage 3 with `write_global_id=False`: `Root_ID` and the ages are written as usual, and the lineage figure still shows the `Global_ID` labels, rebuilt from the graph.
 
 ## Testing
 
@@ -117,7 +118,7 @@ Notes:
 pytest
 ```
 
-72 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels.
+75 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 

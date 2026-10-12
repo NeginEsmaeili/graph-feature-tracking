@@ -47,7 +47,8 @@ def _root_int(rid: str | int) -> int | float:
 # child's ID depends on its parent's already-assigned ID.
 # ============================================================
 def assign_lineage(
-    graph: dict, verbose: bool = False
+    graph: dict, verbose: bool = False, *, global_ids: bool = True,
+    root_labels: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, pd.Timestamp]]:
     """Stage 3A: the Root_ID and Global_ID of every storm, assigned in time order (graph["order"]).
 
@@ -62,6 +63,13 @@ def assign_lineage(
       - several parents, at least one split (split+merge): Root_ID chosen as for a merge;
         the closest split parent of that lineage gives the suffixed Global_ID, and the
         other parents' Global_IDs are appended after "-".
+    global_ids=False: only the Root_IDs are assigned (the same values as with True); the
+    Global_ID text is not built and the returned global_id dict is empty. For long or busy
+    datasets, where Global_ID can grow too long to store (every split-and-re-merge cycle
+    doubles it; e.g. ~80 million characters for one storm in one week of full-resolution G5NR).
+    root_labels: {app_id: Root_ID} used for storms without a parent instead of the next
+    number -- to rebuild the labels of part of a graph from its stored Root_IDs (for example
+    one lineage for a figure; the part must include every ancestor of the storms labelled).
     Returns (global_id, root_id, root_start): dicts by app_id, and the start time of each
     Root_ID.
     """
@@ -108,6 +116,16 @@ def assign_lineage(
             return None
         return min(cand.keys(), key=lambda r: (cand[r], _root_int(r)))
 
+    def new_root(aid, node_t):
+        # the next number, or the stored Root_ID when root_labels is given
+        nonlocal counter
+        if root_labels is None:
+            lbl = str(counter); counter += 1
+        else:
+            lbl = str(root_labels[aid])
+        gid[aid] = lbl if global_ids else ""
+        rid[aid] = lbl; root_start[lbl] = node_t
+
     n_done = 0
     for aid in order:
         plist = [(pid, et) for (pid, et) in parents.get(aid, []) if pid in gid]
@@ -115,8 +133,7 @@ def assign_lineage(
 
         # CASE 0 — no parents -> new root
         if not plist:
-            lbl = str(counter); counter += 1
-            gid[aid] = lbl; rid[aid] = lbl; root_start[lbl] = node_t
+            new_root(aid, node_t)
             n_done += 1
             continue
 
@@ -136,8 +153,12 @@ def assign_lineage(
 
         # CASE B — pure split (one split parent)
         if len(pinfo) == 1 and parent_types[0].startswith("Split"):
-            suf = split_suffix(pinfo[0]["pid"], aid)
-            gid[aid] = f"{pinfo[0]['gid']}{suf}"; rid[aid] = pinfo[0]["rid"]
+            if global_ids:
+                suf = split_suffix(pinfo[0]["pid"], aid)
+                gid[aid] = f"{pinfo[0]['gid']}{suf}"
+            else:
+                gid[aid] = ""
+            rid[aid] = pinfo[0]["rid"]
             n_done += 1
             continue
 
@@ -148,8 +169,8 @@ def assign_lineage(
         # merged object inherits whichever parent's ROOT started earliest
         # (ties broken by lowest Root_ID number) -- see oldest_root() above.
         if len(pinfo) > 1 and not split_parents:
-            uniq = sorted(set(parent_labels))
-            gid[aid] = "-".join(uniq)
+            uniq = sorted(set(parent_labels)) if global_ids else sorted({p["rid"] for p in pinfo})
+            gid[aid] = "-".join(uniq) if global_ids else ""
             sel = oldest_root(pinfo)
             rid[aid] = sel if sel is not None else str(_root_int(uniq[0]))
             n_done += 1
@@ -174,28 +195,33 @@ def assign_lineage(
                     return float("inf")
                 return haversine_km(pcy, pcx, ccy, ccx)
             best = min(cand, key=d)
-            suf = split_suffix(best["pid"], aid)
-            left = f"{best['gid']}{suf}"
-            merged = sorted({p["gid"] for p in pinfo if p["pid"] != best["pid"]})
-            gid[aid] = f"{left}-{'-'.join(merged)}" if merged else left
+            if global_ids:
+                suf = split_suffix(best["pid"], aid)
+                left = f"{best['gid']}{suf}"
+                merged = sorted({p["gid"] for p in pinfo if p["pid"] != best["pid"]})
+                gid[aid] = f"{left}-{'-'.join(merged)}" if merged else left
+            else:
+                gid[aid] = ""
             rid[aid] = sel if sel is not None else best["rid"]
             n_done += 1
             continue
 
         # Fallback (should not be reached)
-        uniq = sorted({p["gid"] for p in pinfo if p["gid"]})
+        if global_ids:
+            uniq = sorted({p["gid"] for p in pinfo if p["gid"]})
+        else:
+            uniq = sorted({p["rid"] for p in pinfo if p["rid"]})
         if uniq:
-            gid[aid] = "-".join(uniq)
+            gid[aid] = "-".join(uniq) if global_ids else ""
             sel = oldest_root(pinfo)
             rid[aid] = sel if sel is not None else str(_root_int(uniq[0]))
         else:
-            lbl = str(counter); counter += 1
-            gid[aid] = lbl; rid[aid] = lbl; root_start[lbl] = node_t
+            new_root(aid, node_t)
         n_done += 1
 
     if verbose:
         print(f"[3A] assigned {n_done:,} nodes")
-    return gid, rid, root_start
+    return (gid if global_ids else {}), rid, root_start
 
 
 # ============================================================
@@ -248,12 +274,17 @@ def fmt(sec: float) -> str:
     return f"{h}h {m}m {s:.2f}s"
 
 def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
-               n_jobs: int, batch_size: int, clear_existing: bool, verbose: bool) -> dict[str, float]:
+               n_jobs: int, batch_size: int, clear_existing: bool, verbose: bool,
+               write_global_id: bool = True) -> dict[str, float]:
     """
     Stage 3 end to end: read the whole graph once, assign lineages (3A,
     serial) and ages (3B, coarse-grained parallel), write both onto the
     ClusterRaw nodes, and print a summary. Stage 2 edges are not changed.
-    Returns the time (seconds) of each part as a dict.
+    write_global_id=False: Root_ID and the ages are written as usual, but no
+    Global_ID (for long or busy datasets, where Global_ID can grow too long to
+    store; see assign_lineage). Lineage figures still show the Global_ID labels:
+    src/plotting.py rebuilds them from the graph. Returns the time (seconds) of
+    each part as a dict.
     """
     from joblib import Parallel, delayed
 
@@ -278,15 +309,18 @@ def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database
 
     # ---- Stage 3A (serial) ----
     t0 = time.time()
-    gid, rid, root_start = assign_lineage(graph, verbose=verbose)
+    gid, rid, root_start = assign_lineage(graph, verbose=verbose, global_ids=write_global_id)
     t_3a = time.time() - t0
     n_roots = len(set(rid.values()))
     print(f"[3A] lineage assigned: {n_roots:,} roots in {fmt(t_3a)}")
 
     t0 = time.time()
-    neo.write_labels(gid, rid, batch_size=batch_size)
+    neo.write_labels(gid if write_global_id else None, rid, batch_size=batch_size)
     t_db_labels = time.time() - t0
-    print(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
+    if write_global_id:
+        print(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
+    else:
+        print(f"[3A] Root_IDs written to Neo4j in {t_db_labels:.2f}s (Global_ID switched off)")
 
     # ---- Stage 3B (coarse parallel) ----
     payloads = group_by_root(graph, rid)

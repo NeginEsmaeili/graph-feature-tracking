@@ -139,7 +139,64 @@ class LineagePlotterEnhanced:
             edge_list.append((k1, k2, rel_props))
 
         print(f"Fetched {len(node_map)} nodes and {len(edge_list)} edges for root {root_id}")
+
+        # Stage 3 run with write_global_id=False: no stored labels -> rebuild them for this figure
+        missing = [k for k, v in node_map.items() if v["Global_ID"] is None]
+        if missing:
+            labels = self.compute_global_ids(missing)
+            for k in missing:
+                node_map[k]["Global_ID"] = labels[k]
+            print(f"Global_ID not stored: computed for {len(missing)} storms from the graph")
         return node_map, edge_list
+
+    def compute_global_ids(self, app_ids: list[str]) -> dict[str, str]:
+        """Global_IDs of the given storms rebuilt from the graph, for databases where Stage 3
+        ran with write_global_id=False. Walks back from the storms through their parents to
+        the lineage starts, collects the edges (with types), the children of every storm
+        reached (split suffixes need all siblings' positions) and the stored Root_IDs, then
+        applies Stage 3's own rule (assign_lineage, starts labelled by their Root_ID).
+        Gives the labels Stage 3 would have written."""
+        from src.neo4j_client import parse_time
+        from src.stage3 import assign_lineage
+
+        node_q = """
+        MATCH (c:ClusterRaw) WHERE c.app_id IN $ids
+        OPTIONAL MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c)
+        RETURN c.app_id AS c, c.Time AS time, c.Cluster_ID AS cluster_id, c.centroid_x AS cx,
+               c.centroid_y AS cy, c.Root_ID AS rid, p.app_id AS p, r.type AS type
+        """
+        children_q = """
+        MATCH (p:ClusterRaw)-[:EVOLVES_TO]->(c:ClusterRaw) WHERE p.app_id IN $ids
+        RETURN p.app_id AS p, c.app_id AS c, c.centroid_x AS cx, c.centroid_y AS cy
+        """
+        time_, cx, cy, cluster_id, root = {}, {}, {}, {}, {}
+        parents, children = defaultdict(list), defaultdict(list)
+        with self.driver.session(database=self.database) as session:
+            frontier = set(app_ids)
+            while frontier:                      # one query per step back in time
+                found = set()
+                for r in session.run(node_q, ids=sorted(frontier)).data():
+                    c = r["c"]
+                    if c not in time_:
+                        time_[c] = parse_time(r["time"])
+                        cx[c] = float(r["cx"]) if r["cx"] is not None else None
+                        cy[c] = float(r["cy"]) if r["cy"] is not None else None
+                        cluster_id[c] = int(r["cluster_id"]) if r["cluster_id"] is not None else 0
+                        root[c] = r["rid"]
+                    if r["p"] is not None:
+                        parents[c].append((r["p"], r["type"] or ""))
+                        found.add(r["p"])
+                frontier = found - set(time_)
+            for r in session.run(children_q, ids=sorted(time_)).data():
+                children[r["p"]].append(r["c"])
+                cx.setdefault(r["c"], float(r["cx"]) if r["cx"] is not None else None)
+                cy.setdefault(r["c"], float(r["cy"]) if r["cy"] is not None else None)
+
+        order = sorted(time_, key=lambda a: (time_[a], cluster_id[a], a))
+        graph = {"time": time_, "cx": cx, "cy": cy, "cluster_id": cluster_id,
+                 "parents": parents, "children": children, "order": order}
+        gid, _, _ = assign_lineage(graph, root_labels=root)
+        return {a: gid[a] for a in app_ids}
 
     def build_graph(self, node_map: dict[str, dict], edge_list: list[tuple[str, str, dict]]) -> nx.DiGraph:
         """The lineage as a networkx DiGraph: nodes by app_id, edges with the attributes in edge_list."""
