@@ -240,19 +240,10 @@ class Neo4jClient:
             s.run("MATCH (n:ClusterRaw) REMOVE n.Global_ID, n.Root_ID, "
                   "n.absolute_age_min, n.relative_age")
 
-    def write_labels(self, gid: dict[str, str] | None, rid: dict[str, str], *, batch_size: int) -> None:
-        """Writes Global_ID and Root_ID onto the nodes (dicts by app_id), batch_size per query.
-        gid=None: writes only Root_ID (Stage 3 with write_global_id=False)."""
-        if gid is None:
-            rows = [{"nid": a, "rid": rid[a]} for a in rid]
-            q = """
-            UNWIND $rows AS r
-            MATCH (n:ClusterRaw {app_id:r.nid})
-            SET n.Root_ID = r.rid
-            """
-        else:
-            rows = [{"nid": a, "gid": gid[a], "rid": rid[a]} for a in gid]
-            q = """
+    def write_labels(self, gid: dict[str, str], rid: dict[str, str], *, batch_size: int) -> None:
+        """Writes Global_ID and Root_ID onto the nodes (dicts by app_id), batch_size per query."""
+        rows = [{"nid": a, "gid": gid[a], "rid": rid[a]} for a in gid]
+        q = """
         UNWIND $rows AS r
         MATCH (n:ClusterRaw {app_id:r.nid})
         SET n.Global_ID = r.gid, n.Root_ID = r.rid

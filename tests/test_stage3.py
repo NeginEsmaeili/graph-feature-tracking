@@ -7,7 +7,9 @@ and get the parent's Global_ID plus a suffix A, B, C... ordered by distance from
 parent (nearest first); a merged child joins the parents' Global_IDs with "-" and takes
 the Root_ID of the lineage that started earliest (tie: lowest Root_ID); a split+merge
 child extends its split parent's Global_ID with the suffix and appends the other
-parents' Global_IDs. Ages: absolute age = minutes since the lineage's first storm;
+parents' Global_IDs. A Global_ID longer than the length limit is saved as its first 30
+characters + "...[n]"; names within the limit and all Root_IDs do not change.
+Ages: absolute age = minutes since the lineage's first storm;
 relative age = absolute age / lineage duration.
 """
 from collections import defaultdict
@@ -118,13 +120,49 @@ def test_paper_figure_2_pattern():
                    "f": "1", "g": "1", "h": "1", "f2": "1"}
 
 
-def test_switching_global_id_off_keeps_the_root_ids():
-    # write_global_id=False in Stage 3: same Root_IDs, no Global_ID text built.
-    g = graph(FIG2_NODES, FIG2_EDGES)
-    _, rid_on, _ = assign_lineage(g)
-    gid_off, rid_off, _ = assign_lineage(g, global_ids=False)
-    assert rid_off == rid_on
-    assert gid_off == {}
+def split_merge_chain(cycles):
+    # One storm that splits in two and merges back, `cycles` times: s0 -> a1, b1 -> m1 -> a2, b2 -> m2 ...
+    nodes, edges, prev = {"s0": (0, 0.0, 0.0)}, [], "s0"
+    for k in range(1, cycles + 1):
+        nodes[f"a{k}"] = (2 * k - 1, 0.0, 0.1)      # nearer split child: suffix A
+        nodes[f"b{k}"] = (2 * k - 1, 0.0, 0.2)      # farther: suffix B
+        nodes[f"m{k}"] = (2 * k, 0.0, 0.0)
+        edges += [(prev, f"a{k}", "Split"), (prev, f"b{k}", "Split"),
+                  (f"a{k}", f"m{k}", "Merged"), (f"b{k}", f"m{k}", "Merged")]
+        prev = f"m{k}"
+    return graph(nodes, edges)
+
+
+def test_split_and_re_merge_doubles_the_name():
+    # Why a limit is needed: every split-and-re-merge cycle copies the name into both pieces
+    # and joins them back, so the name roughly doubles (5, 13, 29, 61, ... characters).
+    gid, _, _ = assign_lineage(split_merge_chain(4), max_name_length=None)
+    assert gid["m1"] == "1A-1B"
+    assert gid["m2"] == "1A-1BA-1A-1BB"
+    assert [len(gid[f"m{k}"]) for k in range(1, 5)] == [5, 13, 29, 61]
+
+
+def test_long_names_are_shortened_and_never_exceed_the_limit():
+    g = split_merge_chain(8)                                  # m8 would have 1,021 characters
+    full, rid_full, _ = assign_lineage(g, max_name_length=None)
+    gid, rid, _ = assign_lineage(g, max_name_length=50)
+    assert rid == rid_full                                    # lineages never change
+    assert all(len(name) <= 50 for name in gid.values())
+    assert all(gid[s] == full[s] for s in gid if len(full[s]) <= 50)   # short names unchanged
+    assert gid["m4"] == full["m4"][:30] + "...[1]"            # first one longer than 50 (61)
+    assert gid["a5"] == gid["m4"] + "A"                       # its children build on the short form
+
+
+def test_each_long_name_gets_its_own_short_name():
+    gid, _, _ = assign_lineage(split_merge_chain(8), max_name_length=50)
+    shortened = [gid[f"m{k}"] for k in range(4, 9)]
+    assert all("...[" in name for name in shortened)
+    assert len(set(shortened)) == len(shortened)              # different storms, different names
+
+
+def test_name_limit_below_50_is_refused():
+    with pytest.raises(ValueError):
+        assign_lineage(split_merge_chain(1), max_name_length=40)
 
 
 def figure_2_part(keep):
@@ -140,8 +178,8 @@ def figure_2_part(keep):
 
 
 def test_labels_rebuilt_from_stored_root_ids_match_stage_3():
-    # How the lineage figure labels storms when Global_ID is not stored: storm "h" and its
-    # ancestors only, lineage starts labelled by their stored Root_ID.
+    # How the full names are rebuilt from the graph (src/plotting.py, full_names): storm "h"
+    # and its ancestors only, lineage starts labelled by their stored Root_ID.
     full_gid, full_rid = labels(FIG2_NODES, FIG2_EDGES)
     keep = ["a", "b", "e", "c", "x", "h"]
     gid, rid, _ = assign_lineage(figure_2_part(keep), root_labels={n: full_rid[n] for n in keep})

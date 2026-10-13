@@ -70,11 +70,14 @@ class LineagePlotterEnhanced:
             "Time": time_str,
         }
 
-    def fetch_lineage_data(self, root_id: str | int) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
+    def fetch_lineage_data(self, root_id: str | int, full_names: bool = False
+                           ) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
         """The storms of one lineage (Root_ID = root_id) and its edges, plus the edges from other
         lineages that merge into it (Merged / Split+Merged) with their parent storms. Returns
         (node_map: app_id -> properties, edge_list: (parent, child, {type, velocity,
-        absolute_age_min of the child, iou, overlap}))."""
+        absolute_age_min of the child, iou, overlap})). full_names=True: every storm's
+        Global_ID is the full name rebuilt from the graph (compute_global_ids) instead of the
+        saved one, which is shortened when longer than GLOBAL_ID_MAX_LENGTH."""
         node_query = """
         MATCH (n:ClusterRaw)
         WHERE n.Root_ID = $rid
@@ -140,22 +143,44 @@ class LineagePlotterEnhanced:
 
         print(f"Fetched {len(node_map)} nodes and {len(edge_list)} edges for root {root_id}")
 
-        # Stage 3 run with write_global_id=False: no stored labels -> rebuild them for this figure
-        missing = [k for k, v in node_map.items() if v["Global_ID"] is None]
-        if missing:
-            labels = self.compute_global_ids(missing)
-            for k in missing:
-                node_map[k]["Global_ID"] = labels[k]
-            print(f"Global_ID not stored: computed for {len(missing)} storms from the graph")
+        # Full names on request; also used when no names are saved (a database built before
+        # Stage 3 wrote Global_IDs)
+        rebuild = list(node_map) if full_names else [k for k, v in node_map.items() if v["Global_ID"] is None]
+        if rebuild:
+            names = self.compute_global_ids(rebuild)
+            for k in rebuild:
+                node_map[k]["Global_ID"] = names[k]
+            print(f"Full Global_IDs rebuilt from the graph for {len(rebuild)} storms")
         return node_map, edge_list
 
+    def full_names(self, root_id: str | int) -> pd.DataFrame:
+        """Every storm of lineage root_id, in time order, with its saved Global_ID (shortened when
+        longer than GLOBAL_ID_MAX_LENGTH) and its full name rebuilt from the graph
+        (compute_global_ids). Columns: app_id, Time, Global_ID, full_name, full_length."""
+        query = """
+        MATCH (n:ClusterRaw) WHERE n.Root_ID = $rid
+        RETURN n.app_id AS app_id, n.Time AS Time, n.Global_ID AS Global_ID
+        ORDER BY n.Time, n.app_id
+        """
+        with self.driver.session(database=self.database) as session:
+            rows = session.run(query, rid=str(root_id)).data()
+        columns = ["app_id", "Time", "Global_ID", "full_name", "full_length"]
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        names = self.compute_global_ids([r["app_id"] for r in rows])
+        df = pd.DataFrame(rows)
+        df["full_name"] = df["app_id"].map(names)
+        df["full_length"] = df["full_name"].str.len()
+        return df[columns]
+
     def compute_global_ids(self, app_ids: list[str]) -> dict[str, str]:
-        """Global_IDs of the given storms rebuilt from the graph, for databases where Stage 3
-        ran with write_global_id=False. Walks back from the storms through their parents to
-        the lineage starts, collects the edges (with types), the children of every storm
-        reached (split suffixes need all siblings' positions) and the stored Root_IDs, then
-        applies Stage 3's own rule (assign_lineage, starts labelled by their Root_ID).
-        Gives the labels Stage 3 would have written."""
+        """Full Global_IDs (no length limit) of the given storms, rebuilt from the graph. Walks
+        back from the storms through their parents to the lineage starts, collects the edges
+        (with types), the children of every storm reached (split suffixes need all siblings'
+        positions) and the stored Root_IDs, then applies Stage 3's own rule (assign_lineage,
+        starts labelled by their Root_ID, max_name_length=None). Gives the names Stage 3 would
+        save without a length limit. For a family that splits and re-merges very often the
+        full names can be extremely long."""
         from src.neo4j_client import parse_time
         from src.stage3 import assign_lineage
 
@@ -195,7 +220,7 @@ class LineagePlotterEnhanced:
         order = sorted(time_, key=lambda a: (time_[a], cluster_id[a], a))
         graph = {"time": time_, "cx": cx, "cy": cy, "cluster_id": cluster_id,
                  "parents": parents, "children": children, "order": order}
-        gid, _, _ = assign_lineage(graph, root_labels=root)
+        gid, _, _ = assign_lineage(graph, root_labels=root, max_name_length=None)
         return {a: gid[a] for a in app_ids}
 
     def build_graph(self, node_map: dict[str, dict], edge_list: list[tuple[str, str, dict]]) -> nx.DiGraph:
@@ -317,12 +342,16 @@ class LineagePlotterEnhanced:
         show_edge_age: bool = True,
         figsize: tuple[float, float] = (22, 7),
         save_path_prefix: str | Path | None = None,
+        full_names: bool = False,
     ) -> None:
         """Figure 2: draws the lineage of root_id (fetch_lineage_data, build_graph, compute_layout) with
         edges coloured by transition type (Persistence = Unchanged + Varied in Size) and, if asked,
         velocity, node-age and edge-age labels. With save_path_prefix, also saves it as .svg, .eps,
-        .pdf and .png (600 dpi)."""
-        node_map, edge_list = self.fetch_lineage_data(root_id)
+        .pdf and .png (600 dpi). full_names=True: the circles show the full Global_IDs rebuilt from
+        the graph instead of the saved ones (which are shortened when longer than
+        GLOBAL_ID_MAX_LENGTH; such full names are too long to read in a figure -- full_names()
+        lists them as a table)."""
+        node_map, edge_list = self.fetch_lineage_data(root_id, full_names=full_names)
 
         if not node_map:
             print("No lineage found for root:", root_id)
