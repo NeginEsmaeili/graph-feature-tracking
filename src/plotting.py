@@ -42,6 +42,21 @@ def get_display_type(edge_type: str) -> str:
     return edge_type
 
 
+# Global_IDs longer than this are drawn shortened in the lineage figure (and listed in full
+# in a table below it); a name of hundreds of characters cannot be drawn in a node.
+MAX_LABEL_CHARS = 20
+
+
+def short_label(name: str, max_chars: int | None = MAX_LABEL_CHARS) -> str:
+    """name for drawing: unchanged if at most max_chars long (or max_chars is None), else its
+    start and end joined by "…", max_chars characters in total."""
+    if max_chars is None or len(name) <= max_chars:
+        return name
+    head = (max_chars - 1) // 2
+    tail = max_chars - 1 - head
+    return f"{name[:head]}…{name[len(name) - tail:]}"
+
+
 class LineagePlotterEnhanced:
     """Draws the lineage of one Root_ID from the graph in Neo4j (paper Figure 2); close() when done."""
 
@@ -70,14 +85,11 @@ class LineagePlotterEnhanced:
             "Time": time_str,
         }
 
-    def fetch_lineage_data(self, root_id: str | int, full_names: bool = False
-                           ) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
+    def fetch_lineage_data(self, root_id: str | int) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
         """The storms of one lineage (Root_ID = root_id) and its edges, plus the edges from other
         lineages that merge into it (Merged / Split+Merged) with their parent storms. Returns
         (node_map: app_id -> properties, edge_list: (parent, child, {type, velocity,
-        absolute_age_min of the child, iou, overlap})). full_names=True: every storm's
-        Global_ID is the full name rebuilt from the graph (compute_global_ids) instead of the
-        saved one, which is shortened when longer than GLOBAL_ID_MAX_LENGTH."""
+        absolute_age_min of the child, iou, overlap}))."""
         node_query = """
         MATCH (n:ClusterRaw)
         WHERE n.Root_ID = $rid
@@ -143,14 +155,13 @@ class LineagePlotterEnhanced:
 
         print(f"Fetched {len(node_map)} nodes and {len(edge_list)} edges for root {root_id}")
 
-        # Full names on request; also used when no names are saved (a database built before
-        # Stage 3 wrote Global_IDs)
-        rebuild = list(node_map) if full_names else [k for k, v in node_map.items() if v["Global_ID"] is None]
-        if rebuild:
-            names = self.compute_global_ids(rebuild)
-            for k in rebuild:
+        # No saved names (a database built before Stage 3 wrote Global_IDs): rebuild them
+        missing = [k for k, v in node_map.items() if v["Global_ID"] is None]
+        if missing:
+            names = self.compute_global_ids(missing)
+            for k in missing:
                 node_map[k]["Global_ID"] = names[k]
-            print(f"Full Global_IDs rebuilt from the graph for {len(rebuild)} storms")
+            print(f"Global_ID not saved: rebuilt from the graph for {len(missing)} storms")
         return node_map, edge_list
 
     def full_names(self, root_id: str | int) -> pd.DataFrame:
@@ -342,16 +353,16 @@ class LineagePlotterEnhanced:
         show_edge_age: bool = True,
         figsize: tuple[float, float] = (22, 7),
         save_path_prefix: str | Path | None = None,
-        full_names: bool = False,
+        max_label_length: int | None = MAX_LABEL_CHARS,
     ) -> None:
         """Figure 2: draws the lineage of root_id (fetch_lineage_data, build_graph, compute_layout) with
         edges coloured by transition type (Persistence = Unchanged + Varied in Size) and, if asked,
         velocity, node-age and edge-age labels. With save_path_prefix, also saves it as .svg, .eps,
-        .pdf and .png (600 dpi). full_names=True: the circles show the full Global_IDs rebuilt from
-        the graph instead of the saved ones (which are shortened when longer than
-        GLOBAL_ID_MAX_LENGTH; such full names are too long to read in a figure -- full_names()
-        lists them as a table)."""
-        node_map, edge_list = self.fetch_lineage_data(root_id, full_names=full_names)
+        .pdf and .png (600 dpi). Global_IDs longer than max_label_length are drawn shortened
+        (short_label) and listed in full in a table printed below the figure (also saved as
+        <save_path_prefix>_full_names.csv); if no name is that long, nothing extra is printed.
+        max_label_length=None draws every name in full."""
+        node_map, edge_list = self.fetch_lineage_data(root_id)
 
         if not node_map:
             print("No lineage found for root:", root_id)
@@ -456,7 +467,7 @@ class LineagePlotterEnhanced:
 
         for n in G.nodes:
             x, y = pos[n]
-            label = str(G.nodes[n].get("Global_ID"))
+            label = short_label(str(G.nodes[n].get("Global_ID")), max_label_length)
 
             if show_node_age:
                 age = node_age.get(n)
@@ -624,3 +635,25 @@ class LineagePlotterEnhanced:
             print(f"Saved PNG: {png_path.name}")
 
         plt.show()
+
+        # Names shortened in the figure: their full names as a table (none: nothing printed)
+        long_names = {n: str(G.nodes[n].get("Global_ID")) for n in G.nodes
+                      if short_label(str(G.nodes[n].get("Global_ID")), max_label_length)
+                      != str(G.nodes[n].get("Global_ID"))}
+        if long_names:
+            cut = [n for n, name in long_names.items() if "...[" in name]   # saved shortened too
+            full = self.compute_global_ids(cut) if cut else {}
+            rows = sorted(((G.nodes[n].get("Time"), short_label(name, max_label_length), full.get(n, name))
+                           for n, name in long_names.items()), key=lambda r: (r[0], r[2]))
+            table = pd.DataFrame(rows, columns=["Time", "Label in figure", "Full Global_ID"])
+            table["Characters"] = table["Full Global_ID"].str.len()
+            print(f"\n{len(table)} Global_IDs in this figure are longer than {max_label_length} "
+                  f"characters and are drawn shortened. Full names:")
+            w = max(len("Label in figure"), int(table["Label in figure"].str.len().max()))
+            print(f"{'Time':<16}  {'Label in figure':<{w}}  {'Characters':>10}  Full Global_ID")
+            for t, label, full_name, n_chars in table.itertuples(index=False):
+                print(f"{t:<16}  {label:<{w}}  {n_chars:>10,}  {full_name}")
+            if save_path_prefix is not None:
+                csv_path = Path(f"{save_path_prefix}_full_names.csv")
+                table.to_csv(csv_path, index=False)
+                print(f"Saved CSV: {csv_path.name}")

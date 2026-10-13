@@ -293,8 +293,8 @@ def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database
     ClusterRaw nodes, and print a summary. Stage 2 edges are not changed.
     Global_IDs longer than GLOBAL_ID_MAX_LENGTH are saved shortened (see
     assign_lineage); the full names can be rebuilt from the graph
-    (src/plotting.py: LineagePlotterEnhanced.full_names, or plot_lineage with
-    full_names=True). Returns the time (seconds) of each part as a dict.
+    (src/plotting.py: LineagePlotterEnhanced.full_names; the lineage figure lists
+    them below it). Returns the time (seconds) of each part as a dict.
     """
     from joblib import Parallel, delayed
 
