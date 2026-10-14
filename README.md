@@ -118,7 +118,7 @@ Notes:
 pytest
 ```
 
-81 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels.
+83 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 

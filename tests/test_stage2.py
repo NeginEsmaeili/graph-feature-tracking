@@ -11,6 +11,7 @@ Persistence edges are stored as "Unchanged", or "Varied in Size" when the relati
 area change |Ac - Ap| / Ap exceeds size_thresh (0.20).
 """
 import math
+from collections import Counter
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -113,6 +114,82 @@ def test_overlap_just_above_0_07_makes_a_split():
     e = overlap_case(7.5)
     assert {k: v["type"] for k, v in e.items()} == {("p", "a"): "Split", ("p", "b"): "Split"}
     assert e[("p", "b")]["overlap"] == pytest.approx(0.075)
+
+
+# The same rules on many random cases: random storms on 30 grid cells with random whole-number
+# cell areas, so every area, IoU and overlap is exact and can land exactly on a threshold. The
+# expected labels are worked out from the paper's rule with Python sets, not with the code's matrices.
+def random_pair(seed, n_cells=30):
+    """Parents, children and cell areas. Each cell belongs to one storm or none; about 70% of the
+    cells keep their storm in the next hour, so all five labels occur."""
+    rng = np.random.default_rng(seed)
+    w = rng.integers(1, 6, n_cells).astype(float)
+    before = rng.integers(0, 5, n_cells)                     # storms 1-4; 0 = no storm
+    after = np.where(rng.random(n_cells) < 0.7, before, rng.integers(0, 5, n_cells))
+    parents = [storm(f"p{k}", np.flatnonzero(before == k), T0, sid=k) for k in range(1, 5) if (before == k).any()]
+    children = [storm(f"c{k}", np.flatnonzero(after == k), T1, sid=k) for k in range(1, 5) if (after == k).any()]
+    return parents, children, w
+
+
+def rule_labels(parents, children, w):
+    """The paper's rule for each parent-child pair, from the two time steps only: Split if p's overlap
+    exceeds 0.07 for two or more children (c among them); Merged if two or more parents (p among
+    them) exceed 0.07 for c; both: Split+Merged; otherwise a persistence edge if p is c's best-IoU
+    parent with IoU > 0.50 (Varied in Size if the area changes by more than 20%)."""
+    area = lambda cells: sum(w[i] for i in cells)
+    P = {p["app_id"]: set(p["cells"]) for p in parents}
+    C = {c["app_id"]: set(c["cells"]) for c in children}
+    ov = {(p, c): area(P[p] & C[c]) / area(C[c]) for p in P for c in C}
+    iou = {(p, c): area(P[p] & C[c]) / area(P[p] | C[c]) for p in P for c in C}
+    n_children = {p: sum(ov[p, c] > 0.07 for c in C) for p in P}
+    n_parents = {c: sum(ov[p, c] > 0.07 for p in P) for c in C}
+    labels = {}
+    for c in C:
+        best = max(P, key=lambda p: iou[p, c])               # ties: the first parent, as in the code
+        for p in P:
+            split = ov[p, c] > 0.07 and n_children[p] >= 2
+            merge = ov[p, c] > 0.07 and n_parents[c] >= 2
+            if split and merge:
+                labels[p, c] = "Split+Merged"
+            elif split:
+                labels[p, c] = "Split"
+            elif merge:
+                labels[p, c] = "Merged"
+            elif p == best and iou[p, c] > 0.50:
+                da = abs(area(C[c]) - area(P[p])) / area(P[p])
+                labels[p, c] = "Varied in Size" if da > 0.20 else "Unchanged"
+    return labels
+
+
+def test_labels_follow_the_papers_rule_on_random_storms():
+    seen = set()
+    for seed in range(300):
+        parents, children, w = random_pair(seed)
+        found = {k: e["type"] for k, e in edges(parents, children, w).items()}
+        assert found == rule_labels(parents, children, w), f"seed {seed}"
+        seen |= set(found.values())
+    assert seen == {"Unchanged", "Varied in Size", "Split", "Merged", "Split+Merged"}   # every label was tested
+
+
+def test_labels_match_counting_each_storms_edges():
+    # The edge-counting reading: one edge out of p and one into c -> persistence; several out of p
+    # -> Split; several into c -> Merged; both -> Split+Merged. It holds because every edge has
+    # overlap > 0.07 (an IoU above 0.50 always means an overlap above 0.50).
+    for seed in range(300):
+        parents, children, w = random_pair(seed)
+        found = edges(parents, children, w)
+        n_out = Counter(p for p, c in found)
+        n_in = Counter(c for p, c in found)
+        for (p, c), e in found.items():
+            if n_out[p] > 1 and n_in[c] > 1:
+                expected = "Split+Merged"
+            elif n_out[p] > 1:
+                expected = "Split"
+            elif n_in[c] > 1:
+                expected = "Merged"
+            else:
+                expected = "Varied in Size" if e["da"] > 0.20 else "Unchanged"
+            assert e["type"] == expected, f"seed {seed}, edge {p} -> {c}"
 
 
 def test_edge_velocity_is_centroid_distance_per_hour():
