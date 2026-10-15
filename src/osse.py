@@ -4,7 +4,8 @@ Demonstration of the GFT graph (paper Figures 3 and 4). The storm objects of a
 region, with their Stage 3 lineage IDs and ages, are exported from the graph.
 For each satellite design (LTAN x true anomaly), TAT-C draws the instrument
 swath over every graph-node time interval; a storm object counts as observed
-when its centroid lies inside a swath of its own interval.
+when its centroid lies inside a swath of its own interval. Needs TAT-C 3.5 or
+later, which computes the swath on the WGS-84 ellipsoid (no projection setting).
 
 scripts/OSSE.ipynb runs the steps in this order; each saves its result in one
 output folder:
@@ -52,6 +53,11 @@ RUNTIME_CSV = "runtime_by_design_all_ltan_true_anomaly.csv"
 FIG3_PNG = "temporal_lineage_age_density_all_shifted_linear.png"
 FIG4_PNG = "expected_node_observability_by_ltan_mean_sem_colorful.png"
 FIG4_PDF = "expected_node_observability_by_ltan_mean_sem_colorful.pdf"
+
+# Coordinates of every geometry here: longitude/latitude. TAT-C (3.5 or later) computes each
+# swath footprint on the WGS-84 ellipsoid and returns it in these coordinates, and the region and
+# the storm centroids are given in them, so no map projection is involved.
+GEO_CRS = "EPSG:4326"
 
 
 # ==========================================================
@@ -277,7 +283,6 @@ def compute_integrated_observation_swaths(
     altitude_m: float,
     swath_width_m: float,
     epoch: datetime,
-    track_crs: str,
     obs_sample_step_seconds: float,
     node_interval_hours: float,
     node_window_mode: str,
@@ -285,14 +290,15 @@ def compute_integrated_observation_swaths(
 ) -> tuple[gpd.GeoDataFrame, float]:
     """
     For one LTAN + true anomaly design:
-      - Generate satellite ground-track/swath geometry (swath drawn in track_crs)
+      - Generate the satellite's swath geometry with TAT-C (3.5 or later: footprints computed
+        on the WGS-84 ellipsoid and returned in longitude/latitude, EPSG:4326)
       - Keep only swaths intersecting the region (lon_min, lon_max, lat_min, lat_max)
       - Assign each swath geometry to graph-node time interval
     """
     t0 = perf_counter()
     lon_min, lon_max, lat_min, lat_max = region
 
-    satellite, instrument = create_single_sso_satellite(
+    satellite, _ = create_single_sso_satellite(
         ltan_minutes=ltan_minutes,
         true_anomaly_deg=true_anomaly_deg,
         altitude_m=altitude_m,
@@ -308,8 +314,8 @@ def compute_integrated_observation_swaths(
 
     region_gdf = gpd.GeoDataFrame(
         geometry=[box(lon_min, lat_min, lon_max, lat_max)],
-        crs="EPSG:4326"
-    ).to_crs(track_crs)
+        crs=GEO_CRS
+    )
 
     region_geom = region_gdf.geometry.iloc[0]
     all_parts = []
@@ -332,12 +338,9 @@ def compute_integrated_observation_swaths(
         for j in range(0, len(sample_times), track_chunk_size):
             chunk_times = sample_times[j:j + track_chunk_size]
 
-            part = compute_ground_track(
-                satellite,
-                instrument,
-                chunk_times,
-                crs=track_crs
-            )
+            # The satellite's single instrument (instrument_index 0); TAT-C works out the
+            # footprint on the ellipsoid itself, so no projection is given.
+            part = compute_ground_track(satellite, chunk_times)
 
             if part is None or len(part) == 0:
                 continue
@@ -345,9 +348,9 @@ def compute_integrated_observation_swaths(
             part = gpd.GeoDataFrame(part, geometry="geometry")
 
             if part.crs is None:
-                part = part.set_crs(track_crs)
+                part = part.set_crs(GEO_CRS)
             else:
-                part = part.to_crs(track_crs)
+                part = part.to_crs(GEO_CRS)
 
             part["time_dt"] = pd.to_datetime(part["time"], utc=True)
             part["node_time_key"] = node_time_key
@@ -375,11 +378,11 @@ def compute_integrated_observation_swaths(
                 "geometry"
             ],
             geometry="geometry",
-            crs=track_crs
+            crs=GEO_CRS
         )
     else:
         obs_gdf = pd.concat(all_parts, ignore_index=True)
-        obs_gdf = gpd.GeoDataFrame(obs_gdf, geometry="geometry", crs=track_crs)
+        obs_gdf = gpd.GeoDataFrame(obs_gdf, geometry="geometry", crs=GEO_CRS)
 
     elapsed = perf_counter() - t0
     return obs_gdf, elapsed
@@ -766,7 +769,7 @@ def run_one_design(ltan_minutes: int, true_anomaly_deg: float, truth_df: pd.Data
 
 def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_values: list[float],
                        n_workers: int, region: tuple[float, float, float, float], altitude_m: float,
-                       swath_width_m: float, epoch: datetime, track_crs: str,
+                       swath_width_m: float, epoch: datetime,
                        obs_sample_step_seconds: float, node_interval_hours: float, node_window_mode: str,
                        track_chunk_size: int, min_lineage_node_count: int,
                        save_detailed_tables: bool) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -781,7 +784,6 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
         altitude_m=altitude_m,
         swath_width_m=swath_width_m,
         epoch=epoch,
-        track_crs=track_crs,
         obs_sample_step_seconds=obs_sample_step_seconds,
         node_interval_hours=node_interval_hours,
         node_window_mode=node_window_mode,
