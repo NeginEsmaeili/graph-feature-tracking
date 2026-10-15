@@ -289,8 +289,9 @@ def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database
                n_jobs: int, batch_size: int, clear_existing: bool, verbose: bool) -> dict[str, float]:
     """
     Stage 3 end to end: read the whole graph once, assign lineages (3A,
-    serial) and ages (3B, coarse-grained parallel), write both onto the
-    ClusterRaw nodes, and print a summary. Stage 2 edges are not changed.
+    serial) and ages (3B: in this process with one worker, coarse-grained
+    parallel with n_jobs > 1), write both onto the ClusterRaw nodes, and
+    print a summary. Stage 2 edges are not changed.
     Global_IDs longer than GLOBAL_ID_MAX_LENGTH are saved shortened (see
     assign_lineage); the full names can be rebuilt from the graph
     (src/plotting.py: LineagePlotterEnhanced.full_names; the lineage figure lists
@@ -333,17 +334,21 @@ def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database
     t_db_labels = time.time() - t0
     print(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
 
-    # ---- Stage 3B (coarse parallel) ----
+    # ---- Stage 3B: one worker in this process, or coarse parallel chunks ----
     payloads = group_by_root(graph, rid)
-    chunks = make_coarse_chunks(payloads, n_jobs)
-    print(f"[3B] {len(payloads):,} roots -> {len(chunks)} coarse chunks "
-          f"(coarse, n_jobs={n_jobs})")
-
-    t0 = time.time()
-    results = Parallel(n_jobs=n_jobs, backend="loky")(
-        delayed(compute_ages_for_chunk)(ch) for ch in chunks
-    )
-    age_results = [x for sub in results for x in sub]
+    if n_jobs is None or n_jobs <= 1:
+        print(f"[3B] {len(payloads):,} roots, one worker (no parallel tasks)")
+        t0 = time.time()
+        age_results = compute_ages_for_chunk(payloads)
+    else:
+        chunks = make_coarse_chunks(payloads, n_jobs)
+        print(f"[3B] {len(payloads):,} roots -> {len(chunks)} coarse chunks "
+              f"(coarse, n_jobs={n_jobs})")
+        t0 = time.time()
+        results = Parallel(n_jobs=n_jobs, backend="loky")(
+            delayed(compute_ages_for_chunk)(ch) for ch in chunks
+        )
+        age_results = [x for sub in results for x in sub]
     t_3b = time.time() - t0
     print(f"[3B] ages computed in {t_3b:.2f}s")
 
@@ -371,7 +376,7 @@ def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database
     for et in edge_types:
         print(f"    {str(et['t']):16s} {et['c']:,}")
     print(f"  Stage 3A (serial): {fmt(t_3a)}")
-    print(f"  Stage 3B (parallel compute): {t_3b:.2f}s")
+    print(f"  Stage 3B (ages, n_jobs={n_jobs}): {t_3b:.2f}s")
     print(f"  Database (setup, read, writes, checks): {t_db:.2f}s")
     print(f"  Total Stage 3:     {fmt(total)}")
     print("=" * 55)

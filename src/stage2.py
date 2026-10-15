@@ -344,6 +344,20 @@ def chunk_list(seq: list, chunk_size: int) -> list[list]:
     return [seq[i:i + chunk_size] for i in range(0, len(seq), chunk_size)]
 
 
+def split_into(seq: list, n_parts: int) -> list[list]:
+    """Splits seq into n_parts consecutive pieces whose sizes differ by at most one (the first
+    len(seq) % n_parts pieces are one longer, as numpy.array_split does); empty pieces are left
+    out. Coarse chunking: one task per worker, as in Stage 1 and Experiment 3."""
+    size, extra = divmod(len(seq), n_parts)
+    pieces, i = [], 0
+    for p in range(n_parts):
+        n = size + (1 if p < extra else 0)
+        if n:
+            pieces.append(seq[i:i + n])
+        i += n
+    return pieces
+
+
 def compute_edges_for_pair_chunk(pair_chunk: list[tuple[str, str]], neo: Neo4jClient, weights_flat: np.ndarray, *,
                                  iou_thresh: float, overlap_thresh: float, size_thresh: float) -> list[dict]:
     """
@@ -388,9 +402,10 @@ def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: n
                               neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
                               iou_thresh: float, overlap_thresh: float, size_thresh: float) -> dict:
     """
-    Worker-safe function for joblib.
-    Opens Neo4j once per chunk, processes all pairs, then closes.
-    Also reports how long the chunk spent reading nodes from Neo4j vs computing.
+    Worker-safe function for joblib: the edges of a list of consecutive time-step pairs (one
+    worker task, or all pairs when Stage 2 runs on one worker).
+    Opens Neo4j once, processes all pairs in order, then closes.
+    Also reports how long it spent reading nodes from Neo4j vs computing.
 
     Returns a dict: chunk_start, chunk_end (times as text), n_pairs, edges (edge
     records), read_seconds, compute_seconds.
@@ -433,14 +448,16 @@ def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: n
 
 def run_stage2(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
                database: str, const_path: str, grid_size: float, step: timedelta, iou_thresh: float,
-               overlap_thresh: float, size_thresh: float, n_jobs: int, pairs_per_task: int,
+               overlap_thresh: float, size_thresh: float, n_jobs: int, pairs_per_task: int | None,
                edge_batch_size: int) -> dict[str, float]:
     """
     Stage 2 end to end: link every pair of consecutive time steps from start
     to end with EVOLVES_TO edges labeled by transition type, replacing the
     edges already there. Prints the total time and how it splits between
     finding edges and the database work, and returns those times (seconds)
-    as a dict.
+    as a dict. With n_jobs > 1 the pairs are split into worker tasks of
+    pairs_per_task pairs, or (None) into one task per worker (coarse); with
+    one worker they are processed in order without tasks.
     """
     start_time = time.time()
 
@@ -473,12 +490,13 @@ def run_stage2(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: st
 def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
                                neo4j_password: str, database: str, const_path: str, grid_size: float,
                                step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
-                               n_jobs: int, pairs_per_task: int, edge_batch_size: int) -> dict[str, float]:
+                               n_jobs: int, pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
     """The Stage 2 work behind run_stage2 (same arguments): creates the Time and app_id
     indexes, clears old Stage 2 and stale Stage 3 outputs, finds the edges of every pair of
-    consecutive time steps (in tasks of pairs_per_task pairs, in parallel when n_jobs > 1)
-    and writes them in batches of edge_batch_size. Returns the time split in seconds:
-    db_setup, find_edges, db_write, and worker_read / worker_compute (summed over workers)."""
+    consecutive time steps (one worker: in order, in this process; n_jobs > 1: in parallel
+    tasks of pairs_per_task pairs, or one task per worker if pairs_per_task is None) and
+    writes them in batches of edge_batch_size. Returns the time split in seconds: db_setup,
+    find_edges, db_write, and worker_read / worker_compute (summed over workers)."""
     # Cell areas (m^2) from the latitude: the same analytic spherical formula as Stage 1 (src/area.py).
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
 
@@ -520,47 +538,45 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
         neo_writer.close()
         return timings
 
-    pair_chunks = chunk_list(pair_list, pairs_per_task)
-
     print(f"Total time-step pairs to process: {len(pair_list)}")
-    print(f"Total chunks: {len(pair_chunks)}")
 
-    total_edges_written = 0
-
-    # Sequential fallback.
+    # One worker: all pairs in time order in this process, without tasks (as in Stage 1).
     if n_jobs is None or n_jobs <= 1:
         print("Running Stage 2 sequentially...")
 
         try:
-            for i, chunk in enumerate(pair_chunks, start=1):
-                t0 = time.time()
-                result = process_pair_chunk_joblib(chunk, weights_flat, **worker_settings)
-                timings["find_edges"] += time.time() - t0
-                edges = result["edges"]
+            t0 = time.time()
+            result = process_pair_chunk_joblib(pair_list, weights_flat, **worker_settings)
+            timings["find_edges"] = time.time() - t0
+            edges = result["edges"]
 
-                t0 = time.time()
-                for b in range(0, len(edges), edge_batch_size):
-                    neo_writer.write_edges(edges[b:b + edge_batch_size])
-                timings["db_write"] += time.time() - t0
+            t0 = time.time()
+            for b in range(0, len(edges), edge_batch_size):
+                neo_writer.write_edges(edges[b:b + edge_batch_size])
+            timings["db_write"] = time.time() - t0
 
-                total_edges_written += len(edges)
-                timings["worker_read"] += result["read_seconds"]
-                timings["worker_compute"] += result["compute_seconds"]
+            timings["worker_read"] = result["read_seconds"]
+            timings["worker_compute"] = result["compute_seconds"]
 
-                print(
-                    f"[chunk {i}/{len(pair_chunks)}] "
-                    f"{result['chunk_start']} -> {result['chunk_end']} | "
-                    f"pairs={result['n_pairs']} edges={len(edges)} "
-                    f"total_edges={total_edges_written}"
-                )
+            print(
+                f"{result['chunk_start']} -> {result['chunk_end']} | "
+                f"pairs={result['n_pairs']} edges={len(edges)}"
+            )
 
         finally:
             neo_writer.close()
 
         return timings
 
-    # Parallel execution.
-    print(f"Running in parallel with n_jobs={n_jobs}, pairs_per_task={pairs_per_task}")
+    # Parallel execution: tasks of pairs_per_task pairs, or one task per worker (coarse).
+    if pairs_per_task is None:
+        pair_chunks = split_into(pair_list, n_jobs)
+    else:
+        pair_chunks = chunk_list(pair_list, pairs_per_task)
+    task_size = "coarse: one per worker" if pairs_per_task is None else f"{pairs_per_task} pairs each"
+    print(f"Running in parallel with n_jobs={n_jobs}: {len(pair_chunks)} tasks ({task_size})")
+
+    total_edges_written = 0
 
     try:
         t0 = time.time()

@@ -34,12 +34,14 @@ OVERLAP_THRESH = 0.07
 SIZE_THRESH = 0.20
 
 # ---- How the pipeline runs: speed only, the graph does not depend on these ----
+# Chosen from Experiment 3: coarse chunks (one task per worker) were fastest for Stage 2
+# (Figure 6), and workers do not speed up the age step (Figure 7).
 STAGE1_N_JOBS = 4               # parallel workers
 STAGE1_BATCH_SIZE = 1000        # storms per Neo4j write
 STAGE2_N_JOBS = 4               # parallel workers
-STAGE2_PAIRS_PER_TASK = 16      # time-step pairs per worker task
+STAGE2_PAIRS_PER_TASK = None    # time-step pairs per worker task; None = coarse: one task per worker
 STAGE2_EDGE_BATCH_SIZE = 2000   # edges per Neo4j write
-STAGE3_N_JOBS = 8               # parallel workers for the age step (3B)
+STAGE3_N_JOBS = 1               # workers for the age step (3B); more than 1: coarse parallel chunks
 STAGE3_BATCH_SIZE = 5000        # storms per Neo4j write
 
 

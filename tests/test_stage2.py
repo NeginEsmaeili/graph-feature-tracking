@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
-from src.stage2 import chunk_list, compute_edges, compute_matrices
+from src.stage2 import chunk_list, compute_edges, compute_matrices, split_into
 
 T0 = datetime(2005, 7, 18, 12, 0)
 T1 = T0 + timedelta(hours=1)
@@ -199,3 +199,18 @@ def test_edge_velocity_is_centroid_distance_per_hour():
 
 def test_chunk_list():
     assert chunk_list(list(range(5)), 2) == [[0, 1], [2, 3], [4]]
+
+
+def test_split_into_one_piece_per_worker():
+    # Coarse chunks: sizes differ by at most one, the longer pieces first (as numpy.array_split);
+    # more workers than items: no empty pieces.
+    assert split_into(list(range(10)), 4) == [[0, 1, 2], [3, 4, 5], [6, 7], [8, 9]]
+    assert split_into(list(range(8)), 4) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    assert split_into(list(range(3)), 4) == [[0], [1], [2]]
+    pairs = [(f"t{i}", f"t{i + 1}") for i in range(1780)]       # the 3-month window, 4 workers
+    assert [len(p) for p in split_into(pairs, 4)] == [445, 445, 445, 445]
+    assert [x for piece in split_into(pairs, 8) for x in piece] == pairs
+    for n in range(30):                                          # same sizes as Experiment 3's coarse
+        for workers in range(1, 9):
+            assert [len(p) for p in split_into(list(range(n)), workers)] == \
+                [len(c) for c in np.array_split(np.arange(n), workers) if len(c)]

@@ -223,3 +223,11 @@ def test_group_by_root_collects_each_lineage():
 
 def test_coarse_chunks_cover_everything_once():
     assert make_coarse_chunks(list(range(10)), 4) == [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9]]
+
+
+def test_ages_are_the_same_with_one_worker_or_in_coarse_chunks():
+    # One worker computes all lineages at once; with several workers each gets a chunk.
+    ns = lambda minutes: (pd.Timestamp(T0, tz="UTC") + pd.Timedelta(minutes=minutes)).value
+    payloads = [(str(r), [(f"{r}-{k}", ns(60 * k + r)) for k in range(r % 4 + 1)]) for r in range(1, 12)]
+    in_chunks = [x for chunk in make_coarse_chunks(payloads, 4) for x in compute_ages_for_chunk(chunk)]
+    assert compute_ages_for_chunk(payloads) == in_chunks
