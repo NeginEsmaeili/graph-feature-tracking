@@ -11,11 +11,14 @@ Neo4j 5 reports as deprecated, split into two plain queries; same results).
 """
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 
 import numpy as np
 import pandas as pd
 from neo4j import GraphDatabase
+
+logger = logging.getLogger(__name__)
 
 # How the Time property is stored on ClusterRaw nodes (text, minute resolution).
 TIME_FMT = "%Y-%m-%d %H:%M"
@@ -56,7 +59,7 @@ class Neo4jClient:
             for prop in properties:
                 s.run(f"CREATE INDEX {INDEX_NAMES[prop]} IF NOT EXISTS FOR (c:ClusterRaw) ON (c.{prop})")
             s.run("CALL db.awaitIndexes()")
-        print(f"✓ Indexes ready: {', '.join(properties)}")
+        logger.info(f"✓ Indexes ready: {', '.join(properties)}")
 
     # ============================================================
     # STAGE 1 — object identification
@@ -97,7 +100,7 @@ class Neo4jClient:
         query = "MATCH (c:ClusterRaw) DETACH DELETE c"
         with self.driver.session(database=self.database) as session:
             session.run(query)
-        print("✓ Cleared existing ClusterRaw nodes from database.")
+        logger.info("✓ Cleared existing ClusterRaw nodes from database.")
 
     # ============================================================
     # STAGE 2 — temporal association
@@ -120,8 +123,8 @@ class Neo4jClient:
             s.run(q_edges)
             s.run(q_labels)
 
-        print("✓ Cleared existing EVOLVES_TO relationships.")
-        print("✓ Removed stale Global_ID and Root_ID node properties.")
+        logger.info("✓ Cleared existing EVOLVES_TO relationships.")
+        logger.info("✓ Removed stale Global_ID and Root_ID node properties.")
 
     def fetch(self, time_str: str) -> list[dict]:
         """The storms at one time step (Stage 2 input), ordered by Cluster_ID: dicts with id

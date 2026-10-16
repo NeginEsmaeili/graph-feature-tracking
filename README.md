@@ -27,6 +27,7 @@ scripts/                          notebooks: settings + calls, run these
   OSSE.ipynb                        sampling OSSE over the Southwest U.S.
 src/                              all functions and the shared settings (the notebooks import them)
   settings.py                       shared settings: time window, thresholds, workers
+  logs.py                           progress messages (Python logging)
   stage1.py  stage2.py  stage3.py   the three pipeline stages
   neo4j_client.py                   every Neo4j query
   area.py  geo_utils.py             grid-cell areas, great-circle distance and velocity
@@ -75,7 +76,7 @@ Put the files anywhere and give their absolute paths in `.env`.
 
 ## Configuration
 
-The settings the paper reports (the time window, the Stage 1 and Stage 2 thresholds, and the pipeline's workers and batch sizes) are in `src/settings.py`, which every notebook reads: change a value there once. Settings only one notebook uses (Experiment 3's worker counts and repeats, the queries of Experiment 2, the OSSE region and orbit) are in that notebook's Settings cell.
+The settings the paper reports (the time window, the Stage 1 and Stage 2 thresholds, and the pipeline's workers and batch sizes) are in `src/settings.py`, which every notebook reads: change a value there once. Settings only one notebook uses (Experiment 3's worker counts and repeats, the queries of Experiment 2, the OSSE region and orbit) are in that notebook's Settings cell. The pipeline's progress messages use Python logging: `LOG_LEVEL` in `src/settings.py` is `"INFO"` (the usual progress and summaries); `"DEBUG"` adds one line per worker task, `"WARNING"` shows only warnings.
 
 Your personal settings go in `.env`: copy `.env.example` to `.env` and fill in your values. `.env` is ignored by Git, so passwords and paths never get committed. **Use absolute paths**: the notebooks run from `scripts/`, so a relative path would be looked up there.
 
@@ -120,7 +121,7 @@ Notes:
 pytest
 ```
 
-88 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
+92 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 

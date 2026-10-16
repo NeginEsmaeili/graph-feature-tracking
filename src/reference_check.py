@@ -11,6 +11,7 @@ as the reference.
 """
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from neo4j import Driver
+
+logger = logging.getLogger(__name__)
 
 
 def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
@@ -49,18 +52,19 @@ def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user:
                 s.run(f"CREATE DATABASE {database} WAIT").consume()
         finally:
             driver.close()
-        print(f"{database}: recreated empty.")
+        logger.info(f"{database}: recreated empty.")
 
     times = {}
     for label, run in (("Stage 1", lambda: run_object_identification(start, end, **conn, **stage1_settings)),
                        ("Stage 2", lambda: run_event_association(start, end, **conn, **stage2_settings)),
                        ("Stage 3", lambda: run_lineage_assignment(**conn, **stage3_settings))):
-        print(f"\n######## {label} ########")
+        logger.info(f"\n######## {label} ########")
         t0 = time.time()
         run()
         times[label] = time.time() - t0
 
-    print("\nRebuild times:", {k: round(v, 1) for k, v in times.items()}, f"| total {sum(times.values()):.1f} s")
+    rounded = {k: round(v, 1) for k, v in times.items()}
+    logger.info(f"\nRebuild times: {rounded} | total {sum(times.values()):.1f} s")
     return times
 
 
@@ -104,16 +108,16 @@ def compare_graphs(new_db: str, reference_db: str, *, neo4j_uri: str, neo4j_user
         driver.close()
 
     lineages = lambda nodes: len({p.get("Root_ID") for p in nodes.values()} - {None})
-    print(f"lineages: {new_db}={lineages(new_nodes)}  {reference_db}={lineages(ref_nodes)}")
+    logger.info(f"lineages: {new_db}={lineages(new_nodes)}  {reference_db}={lineages(ref_nodes)}")
 
     identical = True
     for kind, new, ref in (("nodes", new_nodes, ref_nodes), ("edges", new_edges, ref_edges)):
         only_new, only_ref, prop = _differences(new, ref)
-        print(f"{kind}: {new_db}={len(new)}  {reference_db}={len(ref)}  "
+        logger.info(f"{kind}: {new_db}={len(new)}  {reference_db}={len(ref)}  "
               f"only in {new_db}={only_new}  only in {reference_db}={only_ref}")
-        print(f"   properties that differ on matching {kind}: {prop if prop else 'none'}")
+        logger.info(f"   properties that differ on matching {kind}: {prop if prop else 'none'}")
         identical = identical and not (only_new or only_ref or prop)
 
-    print("\nRESULT:", f"{new_db} is IDENTICAL to {reference_db}" if identical
-          else f"{new_db} DIFFERS from {reference_db} -- see above")
+    logger.info("\nRESULT: " + (f"{new_db} is IDENTICAL to {reference_db}" if identical
+                                else f"{new_db} DIFFERS from {reference_db} -- see above"))
     return identical

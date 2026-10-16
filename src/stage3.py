@@ -14,6 +14,7 @@ the bottom connects them to the database.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -24,6 +25,8 @@ from src.geo_utils import haversine_km
 
 if TYPE_CHECKING:
     import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 # This module is kept light on purpose: compute_ages_for_chunk runs in parallel
 # worker processes, and every new worker imports this module first. pandas,
@@ -57,7 +60,7 @@ def _root_int(rid: str | int) -> int | float:
 # child's ID depends on its parent's already-assigned ID.
 # ============================================================
 def assign_lineage(
-    graph: dict, verbose: bool = False, *, max_name_length: int | None = GLOBAL_ID_MAX_LENGTH,
+    graph: dict, *, max_name_length: int | None = GLOBAL_ID_MAX_LENGTH,
     root_labels: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, pd.Timestamp]]:
     """Stage 3A: the Root_ID and Global_ID of every storm, assigned in time order (graph["order"]).
@@ -231,8 +234,7 @@ def assign_lineage(
             new_root(aid, node_t)
         n_done += 1
 
-    if verbose:
-        print(f"[3A] assigned {n_done:,} nodes")
+    logger.debug(f"[3A] assigned {n_done:,} nodes")
     return gid, rid, root_start
 
 
@@ -286,8 +288,8 @@ def fmt(sec: float) -> str:
     return f"{h}h {m}m {s:.2f}s"
 
 def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
-                           n_jobs: int, batch_size: int, clear_existing: bool,
-                           verbose: bool) -> dict[str, float]:
+                           n_jobs: int, batch_size: int,
+                           clear_existing: bool) -> dict[str, float]:
     """
     Stage 3 end to end: read the whole graph once, assign lineages (3A,
     serial) and ages (3B: in this process with one worker, coarse-grained
@@ -309,41 +311,41 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
 
     if clear_existing:
         neo.clear_stage3()
-        print("✓ Cleared previous Stage 3 properties (edges preserved).")
+        logger.info("✓ Cleared previous Stage 3 properties (edges preserved).")
     t_db_setup = time.time() - t0
 
     # ---- read whole graph once ----
     t0 = time.time()
     graph = neo.read_graph()
     t_db_read = time.time() - t0
-    print(f"[read] {graph['n_nodes']:,} nodes, {graph['n_edges']:,} edges "
+    logger.info(f"[read] {graph['n_nodes']:,} nodes, {graph['n_edges']:,} edges "
           f"in {t_db_read:.2f}s")
 
     # ---- Stage 3A (serial) ----
     t0 = time.time()
-    gid, rid, root_start = assign_lineage(graph, verbose=verbose)
+    gid, rid, root_start = assign_lineage(graph)
     t_3a = time.time() - t0
     n_roots = len(set(rid.values()))
-    print(f"[3A] lineage assigned: {n_roots:,} roots in {fmt(t_3a)}")
+    logger.info(f"[3A] lineage assigned: {n_roots:,} roots in {fmt(t_3a)}")
     n_short = sum("...[" in g for g in gid.values())
     if n_short:
-        print(f"[3A] {n_short:,} storms have a Global_ID longer than {GLOBAL_ID_MAX_LENGTH:,} "
+        logger.info(f"[3A] {n_short:,} storms have a Global_ID longer than {GLOBAL_ID_MAX_LENGTH:,} "
               f"characters: saved shortened (first {SHORT_NAME_KEEP} characters + ...[n])")
 
     t0 = time.time()
     neo.write_labels(gid, rid, batch_size=batch_size)
     t_db_labels = time.time() - t0
-    print(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
+    logger.info(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
 
     # ---- Stage 3B: one worker in this process, or coarse parallel chunks ----
     payloads = group_by_root(graph, rid)
     if n_jobs is None or n_jobs <= 1:
-        print(f"[3B] {len(payloads):,} roots, one worker (no parallel tasks)")
+        logger.info(f"[3B] {len(payloads):,} roots, one worker (no parallel tasks)")
         t0 = time.time()
         age_results = compute_ages_for_chunk(payloads)
     else:
         chunks = make_coarse_chunks(payloads, n_jobs)
-        print(f"[3B] {len(payloads):,} roots -> {len(chunks)} coarse chunks "
+        logger.info(f"[3B] {len(payloads):,} roots -> {len(chunks)} coarse chunks "
               f"(coarse, n_jobs={n_jobs})")
         t0 = time.time()
         results = Parallel(n_jobs=n_jobs, backend="loky")(
@@ -351,12 +353,12 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
         )
         age_results = [x for sub in results for x in sub]
     t_3b = time.time() - t0
-    print(f"[3B] ages computed in {t_3b:.2f}s")
+    logger.info(f"[3B] ages computed in {t_3b:.2f}s")
 
     t0 = time.time()
     neo.write_ages(age_results, batch_size=batch_size)
     t_db_ages = time.time() - t0
-    print(f"[3B] ages written to Neo4j in {t_db_ages:.2f}s")
+    logger.info(f"[3B] ages written to Neo4j in {t_db_ages:.2f}s")
 
     # ---- verification summary ----
     t0 = time.time()
@@ -368,19 +370,19 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
     t_db = t_db_setup + t_db_read + t_db_labels + t_db_ages + t_db_checks
     total = time.time() - t_all
 
-    print("=" * 55)
-    print("STAGE 3 SUMMARY")
-    print(f"  nodes labeled (Root_ID set): {labeled:,} / {graph['n_nodes']:,}")
-    print(f"  distinct roots:              {n_roots:,}")
-    print(f"  nodes with ages written:     {aged:,} / {graph['n_nodes']:,}")
-    print("  edge type counts:")
+    logger.info("=" * 55)
+    logger.info("STAGE 3 SUMMARY")
+    logger.info(f"  nodes labeled (Root_ID set): {labeled:,} / {graph['n_nodes']:,}")
+    logger.info(f"  distinct roots:              {n_roots:,}")
+    logger.info(f"  nodes with ages written:     {aged:,} / {graph['n_nodes']:,}")
+    logger.info("  edge type counts:")
     for et in edge_types:
-        print(f"    {str(et['t']):16s} {et['c']:,}")
-    print(f"  Stage 3A (serial): {fmt(t_3a)}")
-    print(f"  Stage 3B (ages, n_jobs={n_jobs}): {t_3b:.2f}s")
-    print(f"  Database (setup, read, writes, checks): {t_db:.2f}s")
-    print(f"  Total Stage 3:     {fmt(total)}")
-    print("=" * 55)
+        logger.info(f"    {str(et['t']):16s} {et['c']:,}")
+    logger.info(f"  Stage 3A (serial): {fmt(t_3a)}")
+    logger.info(f"  Stage 3B (ages, n_jobs={n_jobs}): {t_3b:.2f}s")
+    logger.info(f"  Database (setup, read, writes, checks): {t_db:.2f}s")
+    logger.info(f"  Total Stage 3:     {fmt(total)}")
+    logger.info("=" * 55)
 
     return {"total": total, "db_setup": t_db_setup, "db_read": t_db_read, "compute_3a": t_3a,
             "db_write_labels": t_db_labels, "compute_3b": t_3b, "db_write_ages": t_db_ages,

@@ -44,6 +44,9 @@ STAGE2_EDGE_BATCH_SIZE = 2000   # edges per Neo4j write
 STAGE3_N_JOBS = 1               # workers for the age step (3B); more than 1: coarse parallel chunks
 STAGE3_BATCH_SIZE = 5000        # storms per Neo4j write
 
+# ---- Messages while running (src/logs.py) ----
+LOG_LEVEL = "INFO"              # "DEBUG": also one line per worker task; "WARNING": only warnings
+
 
 def show() -> None:
     """Prints every setting above (name and value), so each notebook shows the values it uses."""

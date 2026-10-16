@@ -23,6 +23,7 @@ Antimeridian handling (the grid wraps at +/-180 degrees longitude):
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import time
 from datetime import timezone
@@ -39,6 +40,8 @@ from src.neo4j_client import Neo4jClient
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 def merge_antimeridian_labels(labels: np.ndarray, num_features: int) -> tuple[np.ndarray, int]:
@@ -340,7 +343,7 @@ def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_
     mask = (times >= pd.Timestamp(start)) & (times <= pd.Timestamp(end))
     times_to_process = [t.to_pydatetime() for t in times[mask]]
 
-    print(f"Processing {len(times_to_process)} time steps with n_jobs={n_jobs}...")
+    logger.info(f"Processing {len(times_to_process)} time steps with n_jobs={n_jobs}...")
 
     if n_jobs is None or n_jobs <= 1:
         # single-worker: open dataset once in main process
@@ -381,10 +384,10 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
     """
     # Area note: cell areas are computed from the latitude (src/area.py). The G5NR constants
     # file's 'agrid_cell_area' is the native ~7 km cell area, not the 0.5-degree cell area.
-    print("Computing analytic (spherical) cell areas -- see area-fix note above...")
+    logger.debug("Computing the analytic (spherical) cell areas ...")
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
     const_area = weights_flat.reshape(nlat, nlon)   # same analytic areas Stage 2 uses, as a (lat, lon) grid
-    print("CONST_AREA computed analytically:", const_area.shape)
+    logger.debug(f"CONST_AREA computed analytically: {const_area.shape}")
 
     start_time = time.time()
 
@@ -399,8 +402,8 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
         const_area=const_area, grid_size=grid_size,
     )
     t_find = time.time() - t0
-    print(f"Total clusters detected: {len(cluster_data)}")
-    print(f"Antimeridian-crossing clusters: {sum(1 for c in cluster_data if c['crosses_antimeridian'])}")
+    logger.info(f"Total clusters detected: {len(cluster_data)}")
+    logger.info(f"Antimeridian-crossing clusters: {sum(1 for c in cluster_data if c['crosses_antimeridian'])}")
 
     writer = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
 
@@ -425,12 +428,12 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
     minutes = int((elapsed % 3600) // 60)
     seconds = elapsed % 60
 
-    print("======================================")
-    print(f"Time window: {start.strftime('%Y-%m-%d %H:%M')} → {end.strftime('%Y-%m-%d %H:%M')}")
-    print(f"Stage 1 completed in {hours}h {minutes}m {seconds:.2f}s")
-    print(f"  {t_find:7.2f}s  finding storms (n_jobs={n_jobs}): reading the data file + computing")
-    print(f"  {t_db_setup:7.2f}s  database setup: index + clearing old nodes")
-    print(f"  {t_db_write:7.2f}s  writing nodes to Neo4j")
-    print("======================================")
+    logger.info("======================================")
+    logger.info(f"Time window: {start.strftime('%Y-%m-%d %H:%M')} → {end.strftime('%Y-%m-%d %H:%M')}")
+    logger.info(f"Stage 1 completed in {hours}h {minutes}m {seconds:.2f}s")
+    logger.info(f"  {t_find:7.2f}s  finding storms (n_jobs={n_jobs}): reading the data file + computing")
+    logger.info(f"  {t_db_setup:7.2f}s  database setup: index + clearing old nodes")
+    logger.info(f"  {t_db_write:7.2f}s  writing nodes to Neo4j")
+    logger.info("======================================")
 
     return {"total": elapsed, "find_storms": t_find, "db_setup": t_db_setup, "db_write": t_db_write}

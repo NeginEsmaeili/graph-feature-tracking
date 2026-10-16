@@ -1,6 +1,7 @@
 """Stage 2 -- temporal association and transition classification (IoU / directional overlap on cell membership)."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,8 @@ from src.neo4j_client import Neo4jClient, TIME_FMT
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 
 # -----------------------
@@ -476,13 +479,13 @@ def run_event_association(start: datetime, end: datetime, *, neo4j_uri: str, neo
     worker_seconds = timings["worker_read"] + timings["worker_compute"]
     read_pct = 100 * timings["worker_read"] / worker_seconds if worker_seconds > 0 else 0.0
 
-    print("======================================")
-    print(f"Stage 2 completed in {minutes}m {seconds:.1f}s")
-    print(f"  {timings['db_setup']:7.2f}s  database setup: indexes + clearing old edges")
-    print(f"  {timings['find_edges']:7.2f}s  finding edges (n_jobs={n_jobs}): inside the workers "
+    logger.info("======================================")
+    logger.info(f"Stage 2 completed in {minutes}m {seconds:.1f}s")
+    logger.info(f"  {timings['db_setup']:7.2f}s  database setup: indexes + clearing old edges")
+    logger.info(f"  {timings['find_edges']:7.2f}s  finding edges (n_jobs={n_jobs}): inside the workers "
           f"{read_pct:.0f}% reading nodes from Neo4j, {100 - read_pct:.0f}% computing")
-    print(f"  {timings['db_write']:7.2f}s  writing edges to Neo4j")
-    print("======================================")
+    logger.info(f"  {timings['db_write']:7.2f}s  writing edges to Neo4j")
+    logger.info("======================================")
 
     return {"total": elapsed, **timings}
 
@@ -500,7 +503,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
     # Cell areas (m^2) from the latitude: the same analytic spherical formula as Stage 1 (src/area.py).
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
 
-    print(
+    logger.debug(
         f"Loaded analytic (spherical) cell weights for grid: "
         f"nlat={nlat}, nlon={nlon}, total={weights_flat.size}"
     )
@@ -534,15 +537,15 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
     pair_list = list(zip(times[:-1], times[1:]))
 
     if not pair_list:
-        print("No time-step pairs to process.")
+        logger.warning("No time-step pairs to process.")
         neo_writer.close()
         return timings
 
-    print(f"Total time-step pairs to process: {len(pair_list)}")
+    logger.info(f"Total time-step pairs to process: {len(pair_list)}")
 
     # One worker: all pairs in time order in this process, without tasks (as in Stage 1).
     if n_jobs is None or n_jobs <= 1:
-        print("Running Stage 2 sequentially...")
+        logger.info("Running Stage 2 sequentially...")
 
         try:
             t0 = time.time()
@@ -558,7 +561,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
             timings["worker_read"] = result["read_seconds"]
             timings["worker_compute"] = result["compute_seconds"]
 
-            print(
+            logger.debug(
                 f"{result['chunk_start']} -> {result['chunk_end']} | "
                 f"pairs={result['n_pairs']} edges={len(edges)}"
             )
@@ -574,7 +577,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
     else:
         pair_chunks = chunk_list(pair_list, pairs_per_task)
     task_size = "coarse: one per worker" if pairs_per_task is None else f"{pairs_per_task} pairs each"
-    print(f"Running in parallel with n_jobs={n_jobs}: {len(pair_chunks)} tasks ({task_size})")
+    logger.info(f"Running in parallel with n_jobs={n_jobs}: {len(pair_chunks)} tasks ({task_size})")
 
     total_edges_written = 0
 
@@ -583,7 +586,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
         results = Parallel(
             n_jobs=n_jobs,
             backend="loky",
-            verbose=10
+            verbose=10 if logger.isEnabledFor(logging.DEBUG) else 0
         )(
             delayed(process_pair_chunk_joblib)(chunk, weights_flat, **worker_settings)
             for chunk in pair_chunks
@@ -602,7 +605,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
             timings["worker_read"] += result["read_seconds"]
             timings["worker_compute"] += result["compute_seconds"]
 
-            print(
+            logger.debug(
                 f"[chunk {i}/{len(results)}] "
                 f"{result['chunk_start']} -> {result['chunk_end']} | "
                 f"pairs={result['n_pairs']} edges={len(edges)} "
