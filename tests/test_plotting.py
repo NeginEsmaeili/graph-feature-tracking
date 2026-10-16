@@ -40,8 +40,11 @@ def lineage(nodes, edges):
 
 
 def test_graph_keeps_storm_and_edge_attributes():
-    G = plotter().build_graph(*lineage({"a": (0, "1"), "b": (1, "1")}, [("a", "b", "Unchanged")]))
+    node_map, edge_list = lineage({"a": (0, "1"), "b": (1, "1")}, [("a", "b", "Unchanged")])
+    node_map["b"]["absolute_age_min"] = 60.0                         # the age Stage 3 stored on the storm
+    G = plotter().build_graph(node_map, edge_list)
     assert G.nodes["b"]["Global_ID"] == "1" and G.edges["a", "b"]["type"] == "Unchanged"
+    assert G.nodes["b"]["absolute_age_min"] == 60.0 and G.nodes["a"]["absolute_age_min"] is None
 
 
 def test_layout_gives_each_storm_its_own_spot_one_column_per_hour():

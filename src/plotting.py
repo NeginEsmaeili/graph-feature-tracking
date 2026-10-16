@@ -74,7 +74,8 @@ class LineagePlotterEnhanced:
         return node.get("app_id")
 
     def _node_props(self, node: Node) -> dict:
-        """The node properties the figure uses: Global_ID, Root_ID, app_id, centroid and Time ("YYYY-MM-DD HH:MM")."""
+        """The node properties the figure uses: Global_ID, Root_ID, app_id, centroid, Time ("YYYY-MM-DD HH:MM")
+        and the storm's age as Stage 3 stored it (absolute_age_min)."""
         time_str = pd.to_datetime(node["Time"]).strftime("%Y-%m-%d %H:%M")
         return {
             "Global_ID": node.get("Global_ID"),
@@ -83,6 +84,7 @@ class LineagePlotterEnhanced:
             "centroid_x": node.get("centroid_x"),
             "centroid_y": node.get("centroid_y"),
             "Time": time_str,
+            "absolute_age_min": node.get("absolute_age_min"),
         }
 
     def fetch_lineage_data(self, root_id: str | int) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
@@ -245,6 +247,7 @@ class LineagePlotterEnhanced:
                 Global_ID=data["Global_ID"],
                 Root_ID=data["Root_ID"],
                 app_id=data["app_id"],
+                absolute_age_min=data.get("absolute_age_min"),
             )
 
         for u, v, props in edge_list:
@@ -370,40 +373,15 @@ class LineagePlotterEnhanced:
 
         G = self.build_graph(node_map, edge_list)
 
-        node_age = {}
-
-        for u, v, data in G.edges(data=True):
-            age = data.get("absolute_age_min")
-            if age is not None:
-                node_age[v] = age
+        # Each storm's age as Stage 3 stored it; a storm that merges in from another
+        # lineage keeps its own age (it has no incoming edge in this figure).
+        node_age = {n: float(age) for n, age in G.nodes(data="absolute_age_min") if age is not None}
 
         pos, unique_ts = self.compute_layout(
             G,
             x_gap=4.2,
             sibling_gap=1.35,
         )
-
-        # Put 11AB below 11AC-11B-432.
-        node_11ab = next(
-            (n for n in G.nodes if str(G.nodes[n].get("Global_ID")) == "11AB"),
-            None,
-        )
-
-        node_11ac_merged = next(
-            (
-                n for n in G.nodes
-                if str(G.nodes[n].get("Global_ID")) == "11AC-11B-432"
-            ),
-            None,
-        )
-
-        if node_11ab is not None and node_11ac_merged is not None:
-            x_ab, y_ab = pos[node_11ab]
-            x_merged, y_merged = pos[node_11ac_merged]
-
-            if y_ab > y_merged:
-                pos[node_11ab] = (x_ab, y_merged)
-                pos[node_11ac_merged] = (x_merged, y_ab)
 
         # Consolidated color map: Unchanged and Varied in Size share one
         # "Persistence" category and color.
@@ -451,6 +429,7 @@ class LineagePlotterEnhanced:
             width=3.4,
             alpha=1.0,
             connectionstyle="arc3,rad=0.03",
+            node_size=node_sizes,      # arrows end at the circle's edge, not under it
             ax=ax,
         )
 
@@ -506,24 +485,6 @@ class LineagePlotterEnhanced:
 
                 label_x = (x1 + x2) / 2
                 label_y = (y1 + y2) / 2 + 0.24
-
-                edge_age = data.get("absolute_age_min")
-                node_labels = {
-                    str(G.nodes[u].get("Global_ID")),
-                    str(G.nodes[v].get("Global_ID")),
-                }
-
-                if edge_age is not None and round(edge_age) == 300:
-                    if node_labels == {"11B-432", "11AC-11B-432"}:
-                        label_x = x1 + 0.50 * (x2 - x1)
-                        label_y = y1 + 0.50 * (y2 - y1) + 0.18
-
-                    elif node_labels == {"11A", "11AA"}:
-                        label_x = x1 + 0.48 * (x2 - x1)
-                        label_y = y1 + 0.48 * (y2 - y1) - 0.05
-
-                    elif node_labels & {"11AB", "11AC-11B-432", "11B-432"}:
-                        label_y = (y1 + y2) / 2 - 0.08
 
                 ax.text(
                     label_x,
