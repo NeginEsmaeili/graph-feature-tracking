@@ -141,3 +141,10 @@ def test_osse_uses_the_shared_time_window(fake_environment):
     run_cells(path, cells[:1], ns)                     # Settings cell only (no TAT-C needed)
     fmt = "%Y-%m-%d %H:%M"
     assert (ns["START_TIME"], ns["END_TIME"]) == (settings.START_TIME.strftime(fmt), settings.END_TIME.strftime(fmt))
+
+
+def test_show_lists_every_shared_setting(capsys):
+    settings.show()
+    out = capsys.readouterr().out
+    names = [n for n in vars(settings) if n.isupper()]
+    assert len(names) >= 10 and all(f"{n} " in out for n in names)

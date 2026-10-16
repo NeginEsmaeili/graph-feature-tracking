@@ -6,16 +6,17 @@ or a corner (8-neighbourhood) form one storm object; cells in the first and last
 longitude columns are neighbours across the +/-180 antimeridian.
 """
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
 import xarray as xr
 from shapely import wkt
 
-from src.stage1 import build_bbox_wkt, process_frame, seam_safe_lon_mean
+from src.stage1 import (build_bbox_wkt, merge_antimeridian_labels, process_frame, process_frame_chunk,
+                        run_node_generation, seam_safe_lon_mean)
 
-THRESHOLD = 5.67037e-8 * 220 ** 4      # sigma * T^4, T = 220 K (about 132.4 W m-2)
+THRESHOLD = 5.67037e-8 * 220 ** 4      # sigma * T^4, T = 220 K (about 132.83 W m-2)
 COLD, WARM = 100.0, 250.0
 WHEN = datetime(2005, 7, 18, 12, 0)
 GRID = 0.5
@@ -135,3 +136,83 @@ def test_bbox_of_a_storm_away_from_the_seam_is_one_rectangle():
     box = wkt.loads(build_bbox_wkt(np.array([1.0, 2.0]), np.array([10.0, 11.5]), GRID, spans_seam=False))
     assert box.geom_type == "Polygon"
     assert box.bounds == pytest.approx((10.0, 1.0, 12.0, 2.5))
+
+
+# ---- Joining labels across the +/-180 seam (merge_antimeridian_labels) ----
+# Labels as scipy.ndimage.label gives them on a flat grid: the first and last columns are
+# neighbours across the antimeridian, rows within one of each other included (8-neighbourhood).
+
+def test_labels_touching_across_the_seam_become_one():
+    labels = np.array([[0, 0, 0, 0],
+                       [1, 0, 0, 2],
+                       [0, 0, 0, 0]])
+    merged, n = merge_antimeridian_labels(labels, 2)
+    assert n == 1 and merged[1, 0] == merged[1, 3] == 1
+
+
+def test_diagonal_neighbours_across_the_seam_count():
+    merged, n = merge_antimeridian_labels(np.array([[1, 0, 0, 0],
+                                                    [0, 0, 0, 2]]), 2)
+    assert n == 1
+
+
+def test_labels_two_rows_apart_stay_separate():
+    labels = np.array([[1, 0, 3, 0],
+                       [0, 0, 0, 0],
+                       [0, 0, 0, 2]])
+    merged, n = merge_antimeridian_labels(labels, 3)
+    assert n == 3 and merged.tolist() == labels.tolist()
+
+
+def test_merges_chain_through_the_seam_and_labels_have_no_gaps():
+    # 2 (east, rows 0-1) touches 1 (west, row 0) and 3 (west, row 2, diagonally): one storm.
+    # 4 is away from the seam and stays alone; the result is labelled 1..n without gaps.
+    labels = np.array([[1, 0, 0, 2],
+                       [0, 4, 0, 2],
+                       [3, 0, 0, 0]])
+    merged, n = merge_antimeridian_labels(labels, 4)
+    assert n == 2
+    assert merged[0, 0] == merged[0, 3] == merged[1, 3] == merged[2, 0] == 1
+    assert merged[1, 1] == 2
+
+
+def test_no_storms_is_returned_unchanged():
+    labels = np.zeros((2, 3), dtype=int)
+    merged, n = merge_antimeridian_labels(labels, 0)
+    assert n == 0 and merged is labels
+
+
+# ---- Several time steps from a data file (process_frame_chunk, run_node_generation) ----
+
+def write_data_file(path, cold_by_hour):
+    """A small file shaped like the G5NR input: LWTUP and PRECTOT on LATS x LONS, one time step
+    for each entry of cold_by_hour (hours after WHEN -> its cold (row, col) cells)."""
+    times = [np.datetime64(WHEN + timedelta(hours=h)) for h in cold_by_hour]
+    lwtup = np.full((len(times), LATS.size, LONS.size), WARM)
+    for k, cells in enumerate(cold_by_hour.values()):
+        for r, c in cells:
+            lwtup[k, r, c] = COLD
+    xr.Dataset({"LWTUP": (("time", "lat", "lon"), lwtup), "PRECTOT": (("time", "lat", "lon"), np.zeros_like(lwtup))},
+               coords={"time": times, "lat": LATS, "lon": LONS}).to_netcdf(path)
+
+
+def test_a_chunk_of_time_steps_gives_the_storms_of_each_frame(tmp_path):
+    path = tmp_path / "met.nc"
+    write_data_file(path, {0: [(1, 1)], 1: [(1, 1), (3, 5)]})
+    times, area = [WHEN, WHEN + timedelta(hours=1)], np.ones((LATS.size, LONS.size))
+    chunk = process_frame_chunk(times, str(path), THRESHOLD, area, GRID)
+    with xr.open_dataset(path) as ds:
+        one_by_one = [s for t in times for s in process_frame(ds, t, THRESHOLD, area, GRID)]
+    assert len(chunk) == 3 and chunk == one_by_one
+
+
+def test_two_workers_find_the_same_storms_as_one(tmp_path):
+    path = tmp_path / "met.nc"
+    write_data_file(path, {0: [(1, 1)], 1: [(1, 1), (3, 5)], 2: [(0, 7)], 3: []})
+    start, end = (t.replace(tzinfo=timezone.utc) for t in (WHEN, WHEN + timedelta(hours=3)))
+    settings = dict(met_path=str(path), lwtup_threshold=THRESHOLD, const_area=np.ones((LATS.size, LONS.size)),
+                    grid_size=GRID)
+    one = run_node_generation(start, end, 1, **settings)
+    two = run_node_generation(start, end, 2, **settings)
+    key = lambda s: (str(s["time"]), s["cluster_id"])
+    assert len(one) == 4 and sorted(one, key=key) == sorted(two, key=key)

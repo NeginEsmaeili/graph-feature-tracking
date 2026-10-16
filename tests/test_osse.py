@@ -7,7 +7,7 @@ standard error are taken over the true-anomaly samples.
 TAT-C's own swath drawing is not tested here (it needs TAT-C's orbit model).
 Skipped when TAT-C is not installed (pip install -e ".[osse]").
 """
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timezone
 
 import pandas as pd
 import pytest
@@ -15,9 +15,12 @@ import pytest
 pytest.importorskip("tatc")
 import geopandas as gpd                                   # noqa: E402
 from shapely.geometry import box                          # noqa: E402
+from tatc import utils                                    # noqa: E402
 
 from src.osse import (                                    # noqa: E402
-    build_sample_times_for_node_interval, compute_stats_by_ltan, compute_truth_lineage_table,
+    TRUTH_NODES_CSV, add_lineage_lifetime_to_observed_lineages, build_sample_times_for_node_interval,
+    compute_stats_by_ltan, compute_truth_lineage_table, create_single_sso_satellite, hour_of_day_decimal,
+    lineage_observation_table, load_truth_storms,
     filter_long_lived_lineages, format_ltan_minutes, get_node_interval, lineage_age_points,
     ltan_minutes_to_time_obj, make_truth_geodataframe, observed_nodes_for_design, shifted_hour,
     summarize_design, truth_subset_summary,
@@ -140,3 +143,44 @@ def test_figure_3_time_axis_starts_at_18_utc():
     pts = lineage_age_points(pd.DataFrame({
         "Root_ID": ["1", "1"], "time": ["2005-07-18 18:00", "2005-07-19 00:30"], "absolute_age_min": [0.0, 390.0]}))
     assert list(pts["plot_hour"]) == [0.0, 6.5] and list(pts["age_min"]) == [0.0, 390.0]
+
+
+def test_hour_of_day_in_decimal_hours():
+    s = pd.Series(pd.to_datetime(["2005-07-18 18:30:00", "2005-07-19 00:00:00", "2005-07-19 06:15:36"]))
+    assert hour_of_day_decimal(s).tolist() == pytest.approx([18.5, 0.0, 6.26])
+
+
+def test_each_observed_lineage_keeps_its_first_observation():
+    observed = storms([("a2", "7", "13:00", 0, 0, 0.5), ("a1", "7", "12:00", 0, 0, 0.0),
+                       ("b1", "9", "14:00", 0, 0, 1.0)])
+    t = lineage_observation_table(780, 45, observed).set_index("Root_ID")
+    assert t.loc["7", "first_observed_time"] == "2005-07-18 12:00" and t.loc["7", "first_observed_relative_age"] == 0.0
+    assert t.loc["7", "number_observed_nodes"] == 2 and t.loc["9", "number_observed_nodes"] == 1
+    assert (t["LTAN_label"].unique().tolist(), t["true_anomaly_deg"].unique().tolist()) == (["13:00"], [45.0])
+    assert lineage_observation_table(780, 45, observed.iloc[0:0]).empty
+
+
+def test_lineage_lifetime_is_added_to_observed_lineages():
+    observed = pd.DataFrame({"Root_ID": ["7", "9"], "first_observed_relative_age": ["0.5", "n/a"]})
+    truth = pd.DataFrame({"Root_ID": ["7", "9", "11"], "lineage_lifetime_hours": [2.0, 0.0, 5.0],
+                          "lineage_node_count": [3, 1, 6]})
+    out = add_lineage_lifetime_to_observed_lineages(observed, truth)
+    assert out["lineage_lifetime_hours"].tolist() == [2.0, 0.0] and out["lineage_node_count"].tolist() == [3, 1]
+    assert out["first_observed_relative_age"].iloc[0] == 0.5 and pd.isna(out["first_observed_relative_age"].iloc[1])
+    assert add_lineage_lifetime_to_observed_lineages(pd.DataFrame(), truth).empty
+
+
+def test_saved_storms_are_read_back_exactly(tmp_path):
+    x = 0.1 + 0.2                                             # 0.30000000000000004: needs all 17 digits
+    pd.DataFrame({"app_id": ["0042"], "Root_ID": ["11"], "Global_ID": ["11A"], "time": ["2005-07-18 20:30"],
+                  "lon": [x], "lat": [33.0]}).to_csv(tmp_path / TRUTH_NODES_CSV, index=False)
+    df = load_truth_storms(str(tmp_path))
+    assert (df.loc[0, "app_id"], df.loc[0, "Root_ID"], df.loc[0, "lon"]) == ("0042", "11", x)
+    assert df.loc[0, "time_key"] == "2005-07-18 20:30" and str(df.loc[0, "time_dt"].tz) == "UTC"
+
+
+def test_satellite_carries_the_requested_swath():
+    sat, inst = create_single_sso_satellite(810, 90.0, altitude_m=700_000, swath_width_m=1_450_000,
+                                            epoch=datetime(2005, 7, 18, 20, 30, tzinfo=timezone.utc))
+    assert sat.instruments == [inst] and sat.name == "Single_SSO_Ltan_1330_TA_090"
+    assert utils.field_of_regard_to_swath_width(700_000, inst.field_of_regard) == pytest.approx(1_450_000)

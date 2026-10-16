@@ -8,8 +8,9 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
+import xarray as xr
 
-from src.area import analytic_cell_area_by_row
+from src.area import analytic_cell_area_by_row, build_cell_area_weights
 from src.geo_utils import compute_velocity_kph, haversine_km
 
 R_AREA = 6371008.8      # Earth radius used by analytic_cell_area_by_row (m)
@@ -61,3 +62,12 @@ def test_velocity_is_distance_over_time():
     assert compute_velocity_kph(t0, t0 + timedelta(hours=2), 0.0, 0.0, 1.0, 0.0) == pytest.approx(one_degree / 2)
     assert compute_velocity_kph(t0 + timedelta(hours=1), t0, 0.0, 0.0, 1.0, 0.0) == pytest.approx(one_degree)
     assert compute_velocity_kph(t0, t0, 0.0, 0.0, 1.0, 0.0) == 0.0
+
+
+def test_cell_area_weights_follow_the_grid_file(tmp_path):
+    lat, lon = np.array([-0.5, 0.0, 0.5]), np.arange(4) * 0.5
+    xr.Dataset(coords={"lat": lat, "lon": lon}).to_netcdf(tmp_path / "const.nc")
+    w, nlat, nlon = build_cell_area_weights(str(tmp_path / "const.nc"), 0.5)
+    assert (nlat, nlon) == (3, 4) and w.shape == (12,)
+    # flat row-major order (row * nlon + col), as Stage 1 stores cells: each latitude row repeated
+    assert np.allclose(w.reshape(3, 4), analytic_cell_area_by_row(lat, 0.5)[:, None])

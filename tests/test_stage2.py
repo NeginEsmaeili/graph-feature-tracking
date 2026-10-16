@@ -17,7 +17,9 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
-from src.stage2 import chunk_list, compute_edges, compute_matrices, split_into
+import src.stage2
+from src.stage2 import (build_label_map, chunk_list, compute_edges, compute_edges_for_pair_chunk,
+                        compute_matrices, make_edge_record, process_pair_chunk_joblib, split_into)
 
 T0 = datetime(2005, 7, 18, 12, 0)
 T1 = T0 + timedelta(hours=1)
@@ -214,3 +216,57 @@ def test_split_into_one_piece_per_worker():
         for workers in range(1, 9):
             assert [len(p) for p in split_into(list(range(n)), workers)] == \
                 [len(c) for c in np.array_split(np.arange(n), workers) if len(c)]
+
+
+# ---- Building blocks: label maps, edge records, worker tasks ----
+
+def test_label_map_marks_each_storms_cells_by_its_position():
+    nodes = [storm("a", [0, 1], T0, sid=1), storm("b", [4], T0, sid=2), storm("c", [], T0, sid=3)]
+    assert build_label_map(nodes, 6).tolist() == [1, 1, 0, 0, 2, 0]
+
+
+def test_label_map_without_storms_is_all_zero():
+    assert build_label_map([], 4).tolist() == [0, 0, 0, 0]
+
+
+def test_edge_record_fields():
+    rec = make_edge_record(storm("p", [0], T0, sid=7), storm("c", [0], T1, sid=9), "t0", "t1", "Split",
+                           np.float64(0.25), np.float64(0.5), np.float64(0.1), np.float64(3.0))
+    assert rec == {"p_appid": "p", "c_appid": "c", "p_id": 7, "c_id": 9, "p_t": "t0", "c_t": "t1",
+                   "iou": 0.25, "overlap": 0.5, "da": 0.1, "v": 3.0, "type": "Split"}
+    assert all(type(rec[k]) is float for k in ("iou", "overlap", "da", "v"))
+
+
+class FakeReader:
+    """Stands in for Neo4jClient: the storms of each time step, and the times that were read."""
+    def __init__(self, frames):
+        self.frames, self.reads = frames, []
+
+    def fetch(self, t):
+        self.reads.append(t)
+        return self.frames.get(t, [])
+
+    def close(self):
+        pass
+
+
+FRAMES = {"t0": [storm("a", range(0, 10), T0)], "t1": [storm("b", range(1, 11), T1)],
+          "t2": [storm("c", range(2, 12), T1 + timedelta(hours=1))]}
+
+
+def test_pair_chunk_reads_each_time_step_once_and_joins_the_pairs():
+    reader, w = FakeReader(FRAMES), np.ones(20)
+    out = compute_edges_for_pair_chunk([("t0", "t1"), ("t1", "t2")], reader, w, **RULES)
+    assert reader.reads == ["t0", "t1", "t2"]                    # t1 is read once, then reused
+    expected = (compute_edges(FRAMES["t0"], FRAMES["t1"], "t0", "t1", w, **RULES)
+                + compute_edges(FRAMES["t1"], FRAMES["t2"], "t1", "t2", w, **RULES))
+    assert out == expected and [(e["p_appid"], e["c_appid"]) for e in out] == [("a", "b"), ("b", "c")]
+
+
+def test_worker_task_returns_its_edges_and_time_split(monkeypatch):
+    monkeypatch.setattr(src.stage2, "Neo4jClient", lambda *args: FakeReader(FRAMES))
+    res = process_pair_chunk_joblib([("t0", "t1")], np.ones(20), neo4j_uri="x", neo4j_user="x",
+                                    neo4j_password="x", database="x", **RULES)
+    assert (res["chunk_start"], res["chunk_end"], res["n_pairs"]) == ("t0", "t1", 1)
+    assert [(e["p_appid"], e["c_appid"]) for e in res["edges"]] == [("a", "b")]
+    assert res["read_seconds"] >= 0 and res["compute_seconds"] >= 0

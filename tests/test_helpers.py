@@ -7,12 +7,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_time_pairs, make_pair_chunks,
-                           make_root_chunks, make_time_chunks, mean_se, standard_error)
+from src.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_stage1_analysis_run_table,
+                           build_stage1_summary_table, build_time_pairs, build_whole_stage_summary,
+                           get_best_methods, make_pair_chunks, make_root_chunks, make_time_chunks, mean_se,
+                           standard_error)
 from src.neo4j_client import parse_time
 from src.plotting import get_display_type
 from src.query_runtime import median_query_time
-from src.storage import folder_size_bytes, humanize_bytes, property_payload
+from src.storage import database_store_bytes, folder_size_bytes, humanize_bytes, property_payload
 
 
 # ---------------- work splitting (Experiment 3) ----------------
@@ -125,3 +127,49 @@ def test_persistence_edge_types_share_one_figure_label():
     assert get_display_type("Unchanged") == "Persistence"
     assert get_display_type("Varied in Size") == "Persistence"
     assert get_display_type("Split+Merged") == "Split+Merged"
+
+
+# ---------------- speedup tables (Experiment 3; paper Equation 5) ----------------
+
+def stage1_run(method, n_jobs, repeat, runtime):
+    return dict(workload="w", method=method, n_jobs=n_jobs, repeat=repeat, runtime_sec=runtime,
+                throughput_steps_per_sec=10 / runtime, total_time_steps=10, total_chunks=n_jobs,
+                min_chunk_size=1, max_chunk_size=1, mean_chunk_size=1.0, total_clusters=5)
+
+
+def test_speedup_is_the_mean_of_each_repeats_own_ratio():
+    # Per repeat: the one-worker time / the two-worker time, then the mean over repeats.
+    # 10 s -> 5 s (2.0x) and 30 s -> 10 s (3.0x): mean 2.5 (not 40 / 15 = 2.67).
+    runs = pd.DataFrame([stage1_run("sequential_baseline", 1, 1, 10.0), stage1_run("sequential_baseline", 1, 2, 30.0),
+                         stage1_run(COARSE_GRAINED, 2, 1, 5.0), stage1_run(COARSE_GRAINED, 2, 2, 10.0)])
+    summary = build_stage1_summary_table(build_stage1_analysis_run_table(runs, [COARSE_GRAINED]))
+    one, two = (summary[(summary["method"] == COARSE_GRAINED) & (summary["n_jobs"] == n)].iloc[0] for n in (1, 2))
+    assert two["mean_speedup"] == pytest.approx(2.5) and two["mean_efficiency"] == pytest.approx(1.25)
+    assert two["stderr_speedup"] == pytest.approx(standard_error([2.0, 3.0]))
+    assert one["mean_speedup"] == 1.0 and one["mean_runtime_sec"] == pytest.approx(20.0)
+
+
+def test_whole_stage_speedups_are_also_per_repeat():
+    rows = [dict(stage="Stage 1", repeat=r, n_jobs=n, total_sec=t, parallel_part_sec=t / 2, database_sec=t / 2,
+                 other_sec=0.0)
+            for r, (t1, t8) in enumerate([(40.0, 20.0), (60.0, 20.0)], start=1) for n, t in ((1, t1), (8, t8))]
+    eight = build_whole_stage_summary(pd.DataFrame(rows)).query("n_jobs == 8").iloc[0]
+    assert eight["mean_speedup_total"] == pytest.approx(2.5)          # (2 + 3) / 2
+    assert eight["mean_speedup_parallel_part"] == pytest.approx(2.5)
+    assert eight["mean_total_sec"] == pytest.approx(20.0)
+
+
+def test_best_method_is_the_fastest_for_each_number_of_workers():
+    summary = pd.DataFrame([dict(workload="w", n_jobs=4, method=FINE_GRAINED, mean_runtime_sec=9.0),
+                            dict(workload="w", n_jobs=4, method=COARSE_GRAINED, mean_runtime_sec=5.0),
+                            dict(workload="w", n_jobs=8, method=FINE_GRAINED, mean_runtime_sec=3.0),
+                            dict(workload="w", n_jobs=8, method=COARSE_GRAINED, mean_runtime_sec=4.0)])
+    best = get_best_methods(summary)
+    assert best[["n_jobs", "method"]].values.tolist() == [[4, COARSE_GRAINED], [8, FINE_GRAINED]]
+
+
+def test_store_size_counts_only_that_databases_store_files(tmp_path):
+    for folder, size in (("databases/truth", 300), ("databases/other", 50), ("transactions/truth", 1000)):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "file").write_bytes(b"x" * size)
+    assert database_store_bytes(str(tmp_path), "truth") == 300
