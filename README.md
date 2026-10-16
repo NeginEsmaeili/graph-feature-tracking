@@ -20,6 +20,7 @@ Stages 1 and 2 are independent across time steps and run in parallel; the lineag
 
 ```
 scripts/                          notebooks: settings + calls, run these
+  GFT Data Download.ipynb           make the input data file from NASA's files (once)
   GFT Stable pipeline Final.ipynb   build the graph (Stages 1-3)
   GFT Lineage Figure.ipynb          draw one lineage (Figure 2)
   GFT Reference Check.ipynb         rebuild the graph and compare it with a reference graph
@@ -28,6 +29,7 @@ scripts/                          notebooks: settings + calls, run these
   OSSE.ipynb                        sampling OSSE over the Southwest U.S.
 src/                              all functions and the shared settings (the notebooks import them)
   settings.py                       shared settings: time window, thresholds, workers
+  g5nr_data.py                      download and combine the G5NR input data
   logs.py                           progress messages (Python logging)
   stage1.py  stage2.py  stage3.py   the three pipeline stages
   neo4j_client.py                   every Neo4j query
@@ -38,6 +40,7 @@ src/                              all functions and the shared settings (the not
   osse.py                           sampling OSSE
   reference_check.py                rebuild-and-compare check
 tests/                            unit tests (pytest)
+data/                             the input data file (ignored by Git; see Data)
 .env.example                      template for your local settings (.env)
 pyproject.toml                    package and dependencies
 ```
@@ -46,7 +49,7 @@ pyproject.toml                    package and dependencies
 
 - **Python 3.10** (tested with 3.10.17).
 - **Neo4j**, tested with Neo4j Desktop 2026.03.1 (Enterprise edition, which allows several databases). Several databases are needed for the Reference Check and for Experiment 1's comparison databases; the pipeline itself needs only one.
-- **Input data**: about 1 GB (see *Data*).
+- **Input data**: one file of about 1 GB, made from NASA's public files (see *Data*).
 - Paper timings were measured on a MacBook Pro, Apple M3 Pro (11 cores: 5 performance, 6 efficiency), 36 GB memory.
 
 ## Installation
@@ -61,25 +64,25 @@ pip install -e ".[dev,osse]"
 
 - `dev` adds pytest. `osse` adds TAT-C 3.5.1 (from PyPI), the version the OSSE results are made with; TAT-C 3.5 or later computes each swath footprint on the WGS-84 ellipsoid. Leave out `osse` if you do not run the OSSE.
 
-Versions used for the paper: numpy 1.26.4, pandas 2.2.3, xarray 2025.4.0, scipy 1.15.2, joblib 1.5.0 (loky backend), neo4j driver 5.28.1, geopandas 1.1.3, shapely 2.0.7, networkx 3.4.2, matplotlib 3.10.3.
+Versions used for the paper: numpy 1.26.4, pandas 2.2.3, xarray 2025.4.0, scipy 1.15.2, joblib 1.5.0 (loky backend), neo4j driver 5.28.1, geopandas 1.1.3, shapely 2.0.7, networkx 3.4.2, matplotlib 3.10.3, netCDF4 1.7.2; the data download was checked with dask 2026.1.2.
 
 ## Data
 
-Two NetCDF files derived from the GEOS-5 Nature Run (G5NR), on a 0.5° latitude–longitude grid (latitudes −66.5° to 66.5°, longitudes −180° to 179.5°), hourly from 2005-07-18 20:30 to 2005-10-01 00:30 UTC (1,781 time steps):
+The input is one NetCDF file made from NASA GMAO's public GEOS-5 Nature Run (G5NR): the 0.5° latitude–longitude, 1-hourly, time-averaged single-level product `tavg01hr_2d_met3_Cx` (https://g5nr.nccs.nasa.gov/data/DATA/0.5000_deg/tavg/tavg01hr_2d_met3_Cx), from 2005-07-18 20:30 to 2005-10-01 00:30 UTC (1,781 hourly time steps, stamped hh:30). It keeps two variables, LWTUP (top-of-atmosphere upwelling longwave radiation, W m⁻²) and PRECTOT (total precipitation, kg m⁻² s⁻¹), and the latitudes −66.5° to 66.5° (longitudes −180° to 179.5°):
 
 | File | Contents | Size |
 |---|---|---|
-| `g5nr_0.5deg_met3_global_66.5_20050718-20051001_3months.nc4` | LWTUP (top-of-atmosphere upwelling longwave radiation) and PRECTOT (total precipitation) | 975 MB |
-| `g5nr_0.5deg_const_area_GLOBAL_66.5.nc4` | the grid (latitudes and longitudes); cell areas are computed from the latitude in `src/area.py` | small |
+| `g5nr_0.5deg_met3_global_66.5_20050718-20051001_3months.nc4` | LWTUP and PRECTOT, 1,781 × 267 × 720 | 975 MB |
 
+To make it, run `scripts/GFT Data Download.ipynb`. Step 1 downloads NASA's 1,781 hourly files into `data/g5nr_hourly/`. A NASA file is about 74 MB (71 variables on the whole globe), so each one is cut right after it arrives to the part above (about 0.6 MB; about 1.1 GB for all hours) and the original is deleted. At the speed we saw (about 3 minutes per file, 4 files at a time) the download takes about a day; files already there are skipped, so it can be stopped and resumed. Step 2 combines the hours into the file above in `data/` (ignored by Git), where the paths in `.env.example` point; the hourly files can be deleted afterwards. Checked against the file used for the paper: the first two hours and the last hour are identical (values, grid and time stamps). The G5NR data are not redistributed here; cite them as NASA GMAO asks.
 
-Put the files anywhere and give their absolute paths in `.env`.
+The cell areas are computed from the grid's latitudes (`src/area.py`). `GFT_CONST_LOCAL` only supplies that grid, so the combined file itself can be used for it: its grid gives the same cell areas as the constants file used for the paper (`g5nr_0.5deg_const_area_GLOBAL_66.5.nc4`).
 
 ## Configuration
 
 The settings the paper reports (the time window, the Stage 1 and Stage 2 thresholds, and the pipeline's workers and batch sizes) are in `src/settings.py`, which every notebook reads: change a value there once. Settings only one notebook uses (Experiment 3's worker counts and repeats, the queries of Experiment 2, the OSSE region and orbit) are in that notebook's Settings cell. The pipeline's progress messages use Python logging: `LOG_LEVEL` in `src/settings.py` is `"INFO"` (the usual progress and summaries); `"DEBUG"` adds one line per worker task, `"WARNING"` shows only warnings.
 
-Your personal settings go in `.env`: copy `.env.example` to `.env` and fill in your values. `.env` is ignored by Git, so passwords and paths never get committed. **Use absolute paths**: the notebooks run from `scripts/`, so a relative path would be looked up there.
+Your personal settings go in `.env`: copy `.env.example` to `.env` and fill in your values. `.env` is ignored by Git, so passwords and paths never get committed. Paths can be absolute, or relative to `scripts/` (the notebooks run from there), like the defaults in `.env.example` (`../data/…`, `../outputs/…`).
 
 | Variable | Meaning |
 |---|---|
@@ -88,9 +91,9 @@ Your personal settings go in `.env`: copy `.env.example` to `.env` and fill in y
 | `NEO4J_EXPERIMENTS_DB` | the reference graph: the full three-month graph that Experiments 1–3 and the OSSE read |
 | `GFT_MET_LOCAL` | data file for the pipeline notebook |
 | `GFT_EXPERIMENTS_MET_LOCAL` | the three-month data file for the experiments and the Reference Check |
-| `GFT_CONST_LOCAL` | grid / constants file |
+| `GFT_CONST_LOCAL` | grid for the cell areas (latitudes and longitudes); the data file itself works |
 | `GFT_NEO4J_DESKTOP_DATA_DIR` | Neo4j's data folder; Experiment 1 reads database sizes on disk from it |
-| `GFT_FIGURES_DIR` | where the lineage figure is saved |
+| `GFT_FIGURES_DIR` | where the lineage figure is saved (default `outputs/figures/`) |
 | `GFT_OSSE_OUTPUT_DIR` | optional; OSSE tables and figures (default: `outputs/osse/` in the repository) |
 
 ## How to run
@@ -99,6 +102,7 @@ Open the notebooks in `scripts/` with the environment above as kernel and run th
 
 | # | Notebook | Reads | Writes | Time* | Gives (paper) |
 |---|---|---|---|---|---|
+| 0 | `GFT Data Download.ipynb` (once) | NASA's G5NR server | the input data file in `data/` | about a day, mostly downloading | the input data |
 | 1 | `GFT Stable pipeline Final.ipynb`: Configuration, Stage 1, Stage 2, Stage 3 | data files | the graph in `NEO4J_DB` | ~1 min (25 + 11 + 26 s) | the graph |
 | — | Set `NEO4J_EXPERIMENTS_DB` to the database built in step 1 (and `NEO4J_DB` to a scratch database) | | | | |
 | 2 | `GFT Lineage Figure.ipynb` | reference graph | lineage figure in `GFT_FIGURES_DIR` | seconds | Figure 2 |
@@ -122,7 +126,7 @@ Notes:
 pytest
 ```
 
-92 unit tests, about 2 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
+124 unit tests, about 5 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 

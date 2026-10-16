@@ -17,6 +17,8 @@ dependencies = [
     "networkx",
     "joblib",
     "xarray",
+    "netCDF4",
+    "dask",
     "matplotlib",
     "python-dotenv",
 ]
