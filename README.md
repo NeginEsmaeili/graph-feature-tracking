@@ -20,7 +20,8 @@ Stages 1 and 2 are independent across time steps and run in parallel; the lineag
 
 ```
 scripts/                          notebooks: settings + calls, run these
-  GFT Stable pipeline Final.ipynb   build the graph (Stages 1-3) + lineage figure
+  GFT Stable pipeline Final.ipynb   build the graph (Stages 1-3)
+  GFT Lineage Figure.ipynb          draw one lineage (Figure 2)
   GFT Reference Check.ipynb         rebuild the graph and compare it with a reference graph
   GFT Experiment 1 and 2.ipynb      graph summary, storage footprint, query runtime
   GFT Experiment 3.ipynb            parallel runtime scaling
@@ -99,8 +100,8 @@ Open the notebooks in `scripts/` with the environment above as kernel and run th
 | # | Notebook | Reads | Writes | Time* | Gives (paper) |
 |---|---|---|---|---|---|
 | 1 | `GFT Stable pipeline Final.ipynb`: Configuration, Stage 1, Stage 2, Stage 3 | data files | the graph in `NEO4J_DB` | ~1 min (25 + 11 + 26 s) | the graph |
-| 2 | same notebook, last cell | the graph | lineage figure in `GFT_FIGURES_DIR` | seconds | Figure 2 |
 | — | Set `NEO4J_EXPERIMENTS_DB` to the database built in step 1 (and `NEO4J_DB` to a scratch database) | | | | |
+| 2 | `GFT Lineage Figure.ipynb` | reference graph | lineage figure in `GFT_FIGURES_DIR` | seconds | Figure 2 |
 | 3 | `GFT Reference Check.ipynb` (optional) | data files, reference graph | rebuilds `NEO4J_DB` | ~2 min | IDENTICAL / differences |
 | 4 | `GFT Experiment 1 and 2.ipynb` | reference graph, data file, Neo4j data folder | two comparison databases (created once) | a few minutes | whole-graph numbers (Section 4.6), Table 2, Table 3 |
 | 5 | `GFT Experiment 3.ipynb` | reference graph, data file | the whole-stage test rewrites `NEO4J_DB` | ~1–1.5 h with 7 repeats (Figures 5 and 6 ~15 min each, whole-stage test ~35 min) | Figures 5, 6, 7 |
@@ -131,7 +132,7 @@ Figure, table and section numbers refer to the current manuscript.
 
 | Paper | Notebook | Function(s) |
 |---|---|---|
-| Figure 2 (example lineage) | pipeline, last cell | `plotting.LineagePlotterEnhanced.plot_lineage` |
+| Figure 2 (example lineage) | Lineage Figure | `plotting.LineagePlotterEnhanced.plot_lineage` |
 | Section 4.6 (whole-graph numbers) | Experiment 1 and 2, Graph summary | `storage.graph_summary` |
 | Section 4.7 (Southwest subset) and Figure 3 | OSSE, Step 1 and Figure 3 | `osse.export_truth_storms`, `osse.plot_temporal_lineage_age_density_shifted_linear` |
 | Section 4.8 and Figure 4 (observability by LTAN) | OSSE, Step 2 and Figure 4 | `osse.run_sampling_sweep`, `osse.plot_node_observability_by_ltan` |
