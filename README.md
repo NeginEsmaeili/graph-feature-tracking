@@ -109,7 +109,7 @@ Open the notebooks in `scripts/` with the environment above as kernel and run th
 | 3 | `GFT Reference Check.ipynb` (optional) | data files, reference graph | rebuilds `NEO4J_DB` | ~2 min | IDENTICAL / differences |
 | 4 | `GFT Experiment 1 and 2.ipynb` | reference graph, data file, Neo4j data folder | two comparison databases (created once) | a few minutes | whole-graph numbers (Section 4.6), Table 2, Table 3 |
 | 5 | `GFT Experiment 3.ipynb` | reference graph, data file | the whole-stage test rewrites `NEO4J_DB` | ~1–1.5 h with 7 repeats (Figures 5 and 6 ~15 min each, whole-stage test ~35 min) | Figures 5, 6, 7 |
-| 6 | `OSSE.ipynb`: Step 1, Figure 3, Step 2, Figure 4 | reference graph | tables and figures in `outputs/osse/` | Step 2 ~1.7 h on 8 workers (TAT-C 3.5.1, ~42 s per design), the rest seconds | Section 4.7 numbers, Figure 3, Figure 4 and Section 4.8 |
+| 6 | `OSSE.ipynb`: Step 1, Figure 3, Step 2, Figure 4 | reference graph | tables and figures in `outputs/osse/` | Step 2 ~1.75 h on 8 workers (TAT-C 3.5.1, ~44 s per design), the rest seconds | Section 4.7 numbers, Figure 3, Figure 4 and Section 4.8 |
 
 \* On the hardware above.
 
