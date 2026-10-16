@@ -1,6 +1,6 @@
 """Reference check: rebuild the whole graph and compare it with a reference graph.
 
-rebuild_graph()   runs Stages 1-3 (the production run_stage1/2/3) into a scratch
+rebuild_graph()   runs Stages 1-3 (the production stage functions) into a scratch
                   database, recreated empty first
 compare_graphs()  compares two databases storm by storm and edge by edge, every
                   property (read only)
@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING
 
 from neo4j import GraphDatabase, READ_ACCESS
 
-from src.stage1 import run_stage1
-from src.stage2 import run_stage2
-from src.stage3 import run_stage3
+from src.stage1 import run_object_identification
+from src.stage2 import run_event_association
+from src.stage3 import run_lineage_assignment
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -52,9 +52,9 @@ def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user:
         print(f"{database}: recreated empty.")
 
     times = {}
-    for label, run in (("Stage 1", lambda: run_stage1(start, end, **conn, **stage1_settings)),
-                       ("Stage 2", lambda: run_stage2(start, end, **conn, **stage2_settings)),
-                       ("Stage 3", lambda: run_stage3(**conn, **stage3_settings))):
+    for label, run in (("Stage 1", lambda: run_object_identification(start, end, **conn, **stage1_settings)),
+                       ("Stage 2", lambda: run_event_association(start, end, **conn, **stage2_settings)),
+                       ("Stage 3", lambda: run_lineage_assignment(**conn, **stage3_settings))):
         print(f"\n######## {label} ########")
         t0 = time.time()
         run()

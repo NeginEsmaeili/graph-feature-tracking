@@ -21,13 +21,13 @@ CONNECTION = {"neo4j_uri", "neo4j_user", "neo4j_password", "database"}
 
 # What the production notebook must take from src/settings.py, per stage.
 SHARED = {
-    "run_stage1": dict(lwtup_threshold=settings.LWTUP_THRESHOLD, grid_size=settings.GRID_SIZE,
+    "run_object_identification": dict(lwtup_threshold=settings.LWTUP_THRESHOLD, grid_size=settings.GRID_SIZE,
                        n_jobs=settings.STAGE1_N_JOBS, batch_size=settings.STAGE1_BATCH_SIZE),
-    "run_stage2": dict(grid_size=settings.GRID_SIZE, step=settings.STEP, iou_thresh=settings.IOU_THRESH,
+    "run_event_association": dict(grid_size=settings.GRID_SIZE, step=settings.STEP, iou_thresh=settings.IOU_THRESH,
                        overlap_thresh=settings.OVERLAP_THRESH, size_thresh=settings.SIZE_THRESH,
                        n_jobs=settings.STAGE2_N_JOBS, pairs_per_task=settings.STAGE2_PAIRS_PER_TASK,
                        edge_batch_size=settings.STAGE2_EDGE_BATCH_SIZE),
-    "run_stage3": dict(n_jobs=settings.STAGE3_N_JOBS, batch_size=settings.STAGE3_BATCH_SIZE),
+    "run_lineage_assignment": dict(n_jobs=settings.STAGE3_N_JOBS, batch_size=settings.STAGE3_BATCH_SIZE),
 }
 
 
@@ -70,13 +70,15 @@ def fake_environment(monkeypatch, tmp_path):
 
 @pytest.fixture
 def production(fake_environment, monkeypatch):
-    """Settings the production notebook passes to run_stage1/2/3."""
-    calls = recorders(monkeypatch, [(src.stage1, "run_stage1"), (src.stage2, "run_stage2"),
-                                    (src.stage3, "run_stage3")])
+    """Settings the production notebook passes to the three stage functions."""
+    calls = recorders(monkeypatch, [(src.stage1, "run_object_identification"), (src.stage2, "run_event_association"),
+                                    (src.stage3, "run_lineage_assignment")])
     path, cells = code_cells("GFT Stable pipeline Final.ipynb")
     ns = {"__name__": "__main__"}
-    run_cells(path, [c for c in cells if "import run_stage" in c or c.lstrip().startswith("# ===============================\n# CONFIGURATION")], ns)
-    assert set(calls) == {"run_stage1", "run_stage2", "run_stage3"}
+    stage_cells = [c for c in cells if any(f"import {name}" in c for name in SHARED)
+                   or c.lstrip().startswith("# ===============================\n# CONFIGURATION")]
+    run_cells(path, stage_cells, ns)
+    assert set(calls) == {"run_object_identification", "run_event_association", "run_lineage_assignment"}
     stage_settings = {k: {p: v for p, v in kw.items() if p not in CONNECTION} for k, (_, kw) in calls.items()}
     return ns["START_TIME"], ns["END_TIME"], stage_settings
 
@@ -94,9 +96,9 @@ def test_reference_check_uses_the_production_settings(production):
     ns = {"__name__": "__main__"}
     run_cells(path, cells[:1], ns)                     # Settings cell only
     assert (ns["START_TIME"], ns["END_TIME"]) == (start, end)
-    assert ns["STAGE1_SETTINGS"] == stages["run_stage1"]
-    assert ns["STAGE2_SETTINGS"] == stages["run_stage2"]
-    assert ns["STAGE3_SETTINGS"] == stages["run_stage3"]
+    assert ns["STAGE1_SETTINGS"] == stages["run_object_identification"]
+    assert ns["STAGE2_SETTINGS"] == stages["run_event_association"]
+    assert ns["STAGE3_SETTINGS"] == stages["run_lineage_assignment"]
 
 
 def test_storage_nodes_database_uses_the_production_stage1_settings(production):
@@ -105,7 +107,7 @@ def test_storage_nodes_database_uses_the_production_stage1_settings(production):
     ns = {"__name__": "__main__"}
     run_cells(path, cells[:1], ns)                     # Settings cell only
     assert (ns["START_TIME"], ns["END_TIME"]) == (start, end)
-    assert {**ns["STAGE1_SETTINGS"], "n_jobs": ns["STAGE1_N_JOBS"]} == stages["run_stage1"]
+    assert {**ns["STAGE1_SETTINGS"], "n_jobs": ns["STAGE1_N_JOBS"]} == stages["run_object_identification"]
 
 
 def test_experiment_3_uses_the_shared_settings(production, monkeypatch):
@@ -123,13 +125,13 @@ def test_experiment_3_uses_the_shared_settings(production, monkeypatch):
                                                   "end": settings.END_TIME.replace(tzinfo=timezone.utc)}
     stage2 = calls["run_stage2_parallelization_experiment"][1]          # Figure 6
     rules = ("grid_size", "step", "iou_thresh", "overlap_thresh", "size_thresh")
-    assert {k: stage2[k] for k in rules} == {k: SHARED["run_stage2"][k] for k in rules}
+    assert {k: stage2[k] for k in rules} == {k: SHARED["run_event_association"][k] for k in rules}
     assert stage2["workloads"]["full_window"] == {"start": settings.START_TIME, "end": settings.END_TIME}
 
     window, whole = calls["run_whole_stage_scaling_experiment"]          # whole-stage test
     assert window == (settings.START_TIME, settings.END_TIME)
-    for key, stage in (("stage1_settings", "run_stage1"), ("stage2_settings", "run_stage2"),
-                       ("stage3_settings", "run_stage3")):
+    for key, stage in (("stage1_settings", "run_object_identification"), ("stage2_settings", "run_event_association"),
+                       ("stage3_settings", "run_lineage_assignment")):
         assert whole[key] == {k: v for k, v in stages[stage].items() if k != "n_jobs"}   # it varies the workers
 
 

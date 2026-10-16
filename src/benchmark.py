@@ -25,9 +25,9 @@ from joblib import Parallel, delayed
 
 from src.area import build_cell_area_weights
 from src.neo4j_client import Neo4jClient, TIME_FMT
-from src.stage1 import process_times_chunk, run_stage1
-from src.stage2 import chunk_list, compute_edges_for_pair_chunk, run_stage2
-from src.stage3 import assign_lineage, group_by_root, compute_ages_for_chunk, run_stage3
+from src.stage1 import process_frame_chunk, run_object_identification
+from src.stage2 import chunk_list, compute_edges_for_pair_chunk, run_event_association
+from src.stage3 import assign_lineage, group_by_root, compute_ages_for_chunk, run_lineage_assignment
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
@@ -81,12 +81,12 @@ def count_clusters_in_time_chunk(times_chunk: list[datetime], return_full_record
                                  met_path: str, lwtup_threshold: float, const_area: np.ndarray,
                                  grid_size: float) -> dict:
     """
-    Benchmark worker: runs the pipeline's Stage 1 worker (process_times_chunk
+    Benchmark worker: runs the pipeline's Stage 1 worker (process_frame_chunk
     in src/stage1.py) on one chunk of time steps, but returns only the number
     of clusters found (the records themselves only if return_full_records),
     so the timing excludes sending results back.
     """
-    records = process_times_chunk(list(times_chunk), met_path, lwtup_threshold, const_area, grid_size)
+    records = process_frame_chunk(list(times_chunk), met_path, lwtup_threshold, const_area, grid_size)
 
     return {
         "n_time_steps": len(times_chunk),
@@ -1219,13 +1219,13 @@ def plot_stage3_results(summary: dict[str, dict], *, strategies: list[str], stra
 # WHOLE-STAGE SCALING (database included)
 # ==========================================================
 # The benchmarks above time only each stage's parallel part. This one times
-# each COMPLETE stage -- the same run_stage1/2/3 the production notebook runs,
+# each COMPLETE stage -- the same stage functions the production notebook runs,
 # database work included -- for each number of workers. If the whole stage
 # stops getting faster while its parallel part keeps speeding up, the
 # bottleneck has moved from computing to the database.
 
 # Which part of each stage runs in parallel workers, and which parts are
-# database work done by the main process (keys of the dicts run_stage1/2/3 return).
+# database work done by the main process (keys of the dicts the three stage functions return).
 PARALLEL_PART = {"Stage 1": "find_storms", "Stage 2": "find_edges", "Stage 3": "compute_3b"}
 DATABASE_PARTS = {
     "Stage 1": ["db_setup", "db_write"],
@@ -1245,8 +1245,8 @@ def run_whole_stage_scaling_experiment(start: datetime, end: datetime, *, neo4j_
 
     This REWRITES the whole graph in `database`, so it refuses to run on any
     name in protected_databases (the reference graph the other experiments read).
-    stage1_settings / stage2_settings / stage3_settings: everything run_stage1 /
-    run_stage2 / run_stage3 needs besides the database connection and n_jobs.
+    stage1_settings / stage2_settings / stage3_settings: everything run_object_identification /
+    run_event_association / run_lineage_assignment needs besides the database connection and n_jobs.
     """
     if database in protected_databases:
         raise ValueError(
@@ -1274,11 +1274,11 @@ def run_whole_stage_scaling_experiment(start: datetime, end: datetime, *, neo4j_
                 # Each stage prints a long log; keep only the times it returns.
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     if stage == "Stage 1":
-                        t = run_stage1(start, end, **conn, n_jobs=n_jobs, **stage1_settings)
+                        t = run_object_identification(start, end, **conn, n_jobs=n_jobs, **stage1_settings)
                     elif stage == "Stage 2":
-                        t = run_stage2(start, end, **conn, n_jobs=n_jobs, **stage2_settings)
+                        t = run_event_association(start, end, **conn, n_jobs=n_jobs, **stage2_settings)
                     else:
-                        t = run_stage3(**conn, n_jobs=n_jobs, **stage3_settings)
+                        t = run_lineage_assignment(**conn, n_jobs=n_jobs, **stage3_settings)
 
                 parallel = t[PARALLEL_PART[stage]]
                 db = sum(t[k] for k in DATABASE_PARTS[stage])

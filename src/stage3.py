@@ -9,7 +9,7 @@ Lineage rule:
     GLOBAL_ID_MAX_LENGTH characters are saved shortened; see assign_lineage).
 
 The lineage and age functions are pure in-memory computation on the graph
-dict built by Neo4jClient.read_graph() (no Neo4j access); run_stage3() at
+dict built by Neo4jClient.read_graph() (no Neo4j access); run_lineage_assignment() at
 the bottom connects them to the database.
 """
 from __future__ import annotations
@@ -285,8 +285,9 @@ def fmt(sec: float) -> str:
     h = int(sec // 3600); m = int((sec % 3600) // 60); s = sec % 60
     return f"{h}h {m}m {s:.2f}s"
 
-def run_stage3(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
-               n_jobs: int, batch_size: int, clear_existing: bool, verbose: bool) -> dict[str, float]:
+def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
+                           n_jobs: int, batch_size: int, clear_existing: bool,
+                           verbose: bool) -> dict[str, float]:
     """
     Stage 3 end to end: read the whole graph once, assign lineages (3A,
     serial) and ages (3B: in this process with one worker, coarse-grained

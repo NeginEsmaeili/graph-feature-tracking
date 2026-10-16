@@ -446,10 +446,10 @@ def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: n
         neo.close()
 
 
-def run_stage2(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
-               database: str, const_path: str, grid_size: float, step: timedelta, iou_thresh: float,
-               overlap_thresh: float, size_thresh: float, n_jobs: int, pairs_per_task: int | None,
-               edge_batch_size: int) -> dict[str, float]:
+def run_event_association(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
+                          neo4j_password: str, database: str, const_path: str, grid_size: float,
+                          step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
+                          n_jobs: int, pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
     """
     Stage 2 end to end: link every pair of consecutive time steps from start
     to end with EVOLVES_TO edges labeled by transition type, replacing the
@@ -491,7 +491,7 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
                                neo4j_password: str, database: str, const_path: str, grid_size: float,
                                step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
                                n_jobs: int, pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
-    """The Stage 2 work behind run_stage2 (same arguments): creates the Time and app_id
+    """The Stage 2 work behind run_event_association (same arguments): creates the Time and app_id
     indexes, clears old Stage 2 and stale Stage 3 outputs, finds the edges of every pair of
     consecutive time steps (one worker: in order, in this process; n_jobs > 1: in parallel
     tasks of pairs_per_task pairs, or one task per worker if pairs_per_task is None) and

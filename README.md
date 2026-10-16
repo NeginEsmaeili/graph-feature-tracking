@@ -135,7 +135,7 @@ Figure, table and section numbers refer to the current manuscript.
 | Section 4.7 (Southwest subset) and Figure 3 | OSSE, Step 1 and Figure 3 | `osse.export_truth_storms`, `osse.plot_temporal_lineage_age_density_shifted_linear` |
 | Section 4.8 and Figure 4 (observability by LTAN) | OSSE, Step 2 and Figure 4 | `osse.run_sampling_sweep`, `osse.plot_node_observability_by_ltan` |
 | Table 2 (storage footprint) | Experiment 1 and 2, Experiment 1 | `storage.run_storage_experiment` |
-| Section 5.2 (construction time) | pipeline (each stage prints its time); Experiment 3, whole-stage test | `stage1.run_stage1`, `stage2.run_stage2`, `stage3.run_stage3` |
+| Section 5.2 (construction time) | pipeline (each stage prints its time); Experiment 3, whole-stage test | `stage1.run_object_identification`, `stage2.run_event_association`, `stage3.run_lineage_assignment` |
 | Table 3 (query runtime) | Experiment 1 and 2, Experiment 2 | `query_runtime.run_query_runtime_experiment` |
 | Figures 5, 6, 7 (parallel scaling) | Experiment 3 | `benchmark.run_stage{1,2,3}_parallelization_experiment` |
 

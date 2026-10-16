@@ -116,12 +116,12 @@ def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_
                                        n_jobs: int, stage1_settings: dict) -> None:
     """Creates the two databases run_storage_experiment compares the full graph with:
     empty_db (a new, empty database) and nodes_db (a new database holding only the Stage 1
-    storm-object nodes from start to end, built by run_stage1 with stage1_settings, which also
+    storm-object nodes from start to end, built by run_object_identification with stage1_settings, which also
     creates Stage 1's Time index). A database that already exists is left as it is unless
     rebuild is True. Refuses any name in protected_databases. Each new database is
     checkpointed so its store files on disk hold all of its data."""
     from neo4j import GraphDatabase
-    from src.stage1 import run_stage1
+    from src.stage1 import run_object_identification
 
     for name in (empty_db, nodes_db):
         if name in protected_databases:
@@ -149,8 +149,9 @@ def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_
 
         if nodes_db in to_build:
             print(f"{nodes_db}: writing Stage 1 nodes ...")
-            run_stage1(start, end, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user, neo4j_password=neo4j_password,
-                       database=nodes_db, n_jobs=n_jobs, **stage1_settings)
+            run_object_identification(start, end, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                                      neo4j_password=neo4j_password, database=nodes_db, n_jobs=n_jobs,
+                                      **stage1_settings)
 
         for name in to_build:
             with driver.session(database=name) as s:

@@ -61,14 +61,14 @@ class Neo4jClient:
     # ============================================================
     # STAGE 1 — object identification
     # ============================================================
-    def save_clusters(self, cluster_list: list[dict], *, batch_size: int) -> None:
+    def save_nodes(self, nodes: list[dict], *, batch_size: int) -> None:
         """
-        cluster_list: list of dicts. Each dict must have flat 'cells' as a list of ints.
+        nodes: storm dicts (stage1.process_frame), one per node; each has flat 'cells' as a list of ints.
 
         Writes Stage 1 storm dicts (stage1.process_frame) as ClusterRaw nodes, batch_size
         per query; a node is matched on Time + Cluster_ID and keeps an existing app_id.
         """
-        if not cluster_list:
+        if not nodes:
             return
         query = """
         UNWIND $rows AS row
@@ -88,8 +88,8 @@ class Neo4jClient:
 
         with self.driver.session(database=self.database) as session:
             # write in batches
-            for i in range(0, len(cluster_list), batch_size):
-                batch = cluster_list[i:i+batch_size]
+            for i in range(0, len(nodes), batch_size):
+                batch = nodes[i:i+batch_size]
                 session.run(query, rows=batch)
 
     def clear_stage1_nodes(self) -> None:

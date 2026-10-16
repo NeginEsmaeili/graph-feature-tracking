@@ -2,7 +2,7 @@
 Stage 1 -- storm-object identification, with chunked parallelism.
 Each worker opens the NetCDF once and processes a chunk of time steps.
 
-run_stage1() runs the whole stage; the pipeline notebook's Stage 1 cell sets
+run_object_identification() runs the whole stage; the pipeline notebook's Stage 1 cell sets
 its settings (number of workers, threshold, batch size, ...).
 
 Antimeridian handling (the grid wraps at +/-180 degrees longitude):
@@ -303,7 +303,7 @@ def process_frame(ds: xr.Dataset, plot_time: datetime, lwtup_threshold: float, c
 # Worker: process a chunk of times (each worker opens dataset once)
 # ===============================
 
-def process_times_chunk(times_chunk: list[datetime], met_path: str, lwtup_threshold: float,
+def process_frame_chunk(times_chunk: list[datetime], met_path: str, lwtup_threshold: float,
                         const_area: np.ndarray, grid_size: float) -> list[dict]:
     """
     times_chunk: list of python datetime objects
@@ -358,7 +358,7 @@ def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_
 
     # Launch parallel workers; each worker opens the dataset once
     results = Parallel(n_jobs=n_jobs, backend="loky")(
-        delayed(process_times_chunk)(list(chunk), met_path, lwtup_threshold, const_area, grid_size) for chunk in chunks
+        delayed(process_frame_chunk)(list(chunk), met_path, lwtup_threshold, const_area, grid_size) for chunk in chunks
     )
 
     # flatten
@@ -368,9 +368,10 @@ def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_
 # RUN STAGE 1 (called from the notebook's Stage 1 cell)
 # ===============================
 
-def run_stage1(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
-               database: str, met_path: str, const_path: str, lwtup_threshold: float, grid_size: float,
-               n_jobs: int, batch_size: int) -> dict[str, float]:
+def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
+                              neo4j_password: str, database: str, met_path: str, const_path: str,
+                              lwtup_threshold: float, grid_size: float, n_jobs: int,
+                              batch_size: int) -> dict[str, float]:
     """
     Stage 1 end to end: find the storm objects at every time step from start
     to end (treated as UTC) and save them to Neo4j as ClusterRaw nodes,
@@ -413,7 +414,7 @@ def run_stage1(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: st
 
     # writing can be time-consuming; consider separating compute-only timing for Experiment 3
     t0 = time.time()
-    writer.save_clusters(cluster_data, batch_size=batch_size)
+    writer.save_nodes(cluster_data, batch_size=batch_size)
     t_db_write = time.time() - t0
     writer.close()
 
