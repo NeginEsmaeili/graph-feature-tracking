@@ -202,7 +202,7 @@ def assign_lineage(
         # that root's split parents, the geographically closest one to this
         # child becomes the "primary" branch (gets the split suffix), and
         # every other contributing parent is appended after a hyphen --
-        # e.g. "11AC-11B-432" in Figure 2 of the paper.
+        # e.g. "11C-544" in Figure 2 (branch C of 11, merged with storm 544).
         if split_parents:
             sel = oldest_root(pinfo)
             cand = [p for p in split_parents

@@ -946,7 +946,7 @@ def shifted_hour(hour_decimal: float | np.ndarray | list[float],
         00:00 -> 6
         06:00 -> 12
         12:00 -> 18
-        18:00 -> 24
+    (the axis covers one day: 17:59 -> 23.98, and 18:00 starts again at 0)
     """
     return (np.asarray(hour_decimal, dtype=float) - start_hour) % 24.0
 
@@ -1113,7 +1113,7 @@ def plot_temporal_lineage_age_density_shifted_linear(
     ax.set_title(title)
     ax.grid(True, alpha=0.2)
 
-    # optional visual cue for midnight
+    # dashed line at midnight (00:00 UTC)
     midnight_position = shifted_hour(0.0)
     ax.axvline(midnight_position, color="black", linestyle="--", linewidth=1.0, alpha=0.35)
     ax.text(
@@ -1192,7 +1192,7 @@ def plot_node_observability_by_ltan(summary_df: pd.DataFrame, stats_df: pd.DataF
     region_text_color = "#6B4E00"
 
     # ==================================================
-    # PLOT PANEL A ONLY
+    # The figure (one panel)
     # ==================================================
     fig, ax = plt.subplots(
         nrows=1,
@@ -1263,7 +1263,8 @@ def plot_node_observability_by_ltan(summary_df: pd.DataFrame, stats_df: pd.DataF
 
     ax.set_ylabel("Observed node fraction (%)")
     ax.set_xlabel("LTAN (local solar time)")
-    ax.set_title("Expected storm-object observability by LTAN (8 Samples)")
+    n_samples = summary_df["true_anomaly_deg"].nunique()
+    ax.set_title(f"Expected storm-object observability by LTAN ({n_samples} Samples)")
 
     # Keep only horizontal grid lines
     ax.grid(False)

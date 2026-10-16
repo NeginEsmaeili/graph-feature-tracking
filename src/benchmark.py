@@ -6,8 +6,11 @@ for several numbers of workers and three ways of splitting the work:
   - medium-grained chunking: fixed-size chunks of units, scheduled dynamically
   - coarse-grained chunking: one chunk per worker
 The work being timed is the pipeline's own code (src/stage1.py,
-src/stage2.py, src/stage3.py); the benchmark workers only count the
-results instead of sending them back to the main process.
+src/stage2.py, src/stage3.py). In Stages 1 and 2 the benchmark workers
+only count the results instead of sending them back to the main process;
+in Stage 3 the ages are sent back, as in the pipeline. The whole-stage
+test (run_whole_stage_scaling_experiment) times each full stage, database
+reads and writes included.
 """
 from __future__ import annotations
 

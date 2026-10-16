@@ -1,7 +1,8 @@
 """Reference check: rebuild the whole graph and compare it with a reference graph.
 
 rebuild_graph()   runs Stages 1-3 (the production stage functions) into a scratch
-                  database, recreated empty first
+                  database (dropped and recreated empty first with recreate_database=True,
+                  as the Reference Check notebook sets)
 compare_graphs()  compares two databases storm by storm and edge by edge, every
                   property (read only)
 
@@ -38,7 +39,8 @@ def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user:
     the time of each stage (s). With recreate_database, the database is first dropped and
     created empty, so index creation is tested from scratch too (needs a Neo4j edition with
     multiple databases, e.g. Neo4j Desktop). Refuses any name in protected_databases.
-    stageN_settings: everything run_stageN needs besides the connection."""
+    stage1_settings / stage2_settings / stage3_settings: everything run_object_identification /
+    run_event_association / run_lineage_assignment needs besides the connection."""
     if database in protected_databases:
         raise ValueError(f"Refusing to rebuild {database!r}: it is protected {sorted(protected_databases)}. "
                          "Use a scratch database.")

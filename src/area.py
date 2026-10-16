@@ -31,8 +31,9 @@ def analytic_cell_area_by_row(lat_values: np.ndarray | list[float], grid_size_de
     latitude (verified against the real area of Arizona: the file gives
     4,311 km^2 vs the true 295,234 km^2; this formula gives 276,109 km^2)
     -- and (b) the Mercator-projection weighting used previously, which
-    over-weights high latitudes (e.g. 6.35x too much at 66.5N) because a
-    flat-map projection distorts area away from the equator.
+    over-weights high latitudes (about 6.3x too much at 66.5N, where the
+    Mercator area stretch is 1/cos^2(66.5 deg) = 6.29) because a flat-map
+    projection distorts area away from the equator.
     """
     R = 6371008.8  # mean Earth radius, m (IUGG mean radius)
     dphi = np.deg2rad(grid_size_deg)

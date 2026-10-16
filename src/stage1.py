@@ -157,8 +157,9 @@ def build_bbox_wkt(cluster_lats: np.ndarray, cluster_lons: np.ndarray, grid_size
             f"{max_lon} {max_lat}, {min_lon} {max_lat}, {min_lon} {min_lat}))"
         )
 
-    # Seam-crossing: split into a west-side box (lon <= 0) and an
-    # east-side box (lon > 0), each expressed in its own native range.
+    # Seam-crossing: one box for the storm's west side, just west of the
+    # antimeridian (lon > 0, near +180), and one for its east side, just east
+    # of it (lon <= 0, near -180), each in its own longitude range.
     west_lons = cluster_lons[cluster_lons > 0]   # near +180
     east_lons = cluster_lons[cluster_lons <= 0]  # near -180
 
@@ -411,11 +412,12 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
     # Time index first, so writing is fast even on a brand-new database
     writer.create_indexes("Time")
 
-    # clear stage1 nodes (optional)
+    # Start clean: deletes every ClusterRaw node in the database, with its edges
+    # (all of them, not only this window's)
     writer.clear_stage1_nodes()
     t_db_setup = time.time() - t0
 
-    # writing can be time-consuming; consider separating compute-only timing for Experiment 3
+    # write the storm nodes (timed on its own; Experiment 3 times the computing without it)
     t0 = time.time()
     writer.save_nodes(cluster_data, batch_size=batch_size)
     t_db_write = time.time() - t0
