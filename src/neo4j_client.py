@@ -32,7 +32,8 @@ INDEX_NAMES = {
 
 
 def parse_time(t: str | pd.Series) -> pd.Timestamp | pd.Series:
-    """Times stored as text (TIME_FMT) to UTC pandas times; unreadable values become NaT."""
+    """Times stored as text (TIME_FMT) to UTC pandas times; unreadable values become NaT (a
+    single missing time, None, gives None)."""
     return pd.to_datetime(t, format=TIME_FMT, errors="coerce", utc=True)
 
 
@@ -107,9 +108,11 @@ class Neo4jClient:
     # ============================================================
     def clear_stage2_outputs(self) -> None:
         """
-        Clears old Stage 2 edges and stale Stage 3 labels.
-        This is useful because if edges are rebuilt, old lineage labels
-        are no longer guaranteed to match the new graph.
+        Deletes the old Stage 2 edges and removes Global_ID and Root_ID from
+        the nodes: once the edges are rebuilt, the old lineage labels may no
+        longer match the graph. The ages (also Stage 3 outputs) are left;
+        Stage 3 removes them with the labels before it writes new ones
+        (clear_stage3, when clear_existing=True).
         """
         q_edges = "MATCH ()-[r:EVOLVES_TO]->() DELETE r"
 
@@ -325,8 +328,7 @@ class Neo4jClient:
         """ClusterRaw nodes with centroid inside the box and Time from start_time to end_time
         (inclusive), with their lineage IDs and ages, ordered by Time then Cluster_ID."""
         # Age is read directly from the ClusterRaw node: it is a lineage-derived property of
-        # the object instance itself, not of the incoming EVOLVES_TO edge (was: OPTIONAL MATCH
-        # ()-[r:EVOLVES_TO]->(n) ... coalesce(max(r.relative_age), 0.0) / coalesce(max(r.absolute_age_min), 0.0)).
+        # the object instance itself, not of the incoming EVOLVES_TO edge.
         query = """
         MATCH (n:ClusterRaw)
         WHERE n.Time >= $start_time
