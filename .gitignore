@@ -8,7 +8,9 @@ __pycache__/
 # Downloaded/generated data (not project code): the G5NR input files go in data/ (see README)
 data/
 *.bsp
-# Tables and figures made by the notebooks (e.g. outputs/osse/); recreate them by running the notebooks
+# Tables and figures made by the notebooks; recreate them by running the notebooks.
+# Exception: the OSSE tables and figures of the paper's run (outputs/osse/, ~1 MB) are committed
+# (added with git add -f), so a rerun can be compared with them; any other new file stays ignored.
 outputs/
 
 # Personal config (Phase 1)
