@@ -184,3 +184,24 @@ def test_satellite_carries_the_requested_swath():
                                             epoch=datetime(2005, 7, 18, 20, 30, tzinfo=timezone.utc))
     assert sat.instruments == [inst] and sat.name == "Single_SSO_Ltan_1330_TA_090"
     assert utils.field_of_regard_to_swath_width(700_000, inst.field_of_regard) == pytest.approx(1_450_000)
+
+
+def test_tatc_gets_the_region_as_mask_and_only_swaths_over_it_are_kept(monkeypatch):
+    # TAT-C (here a stand-in) is asked for the swaths with the region as mask, so it can skip the
+    # times when the satellite cannot see it; a swath that does not reach the region is dropped.
+    import src.osse as osse
+    calls = []
+
+    def fake_ground_track(satellite, times, mask=None):
+        calls.append(mask)
+        return gpd.GeoDataFrame({"time": [times[0], times[1]]},
+                                geometry=[box(1, 1, 2, 2), box(20, 20, 21, 21)], crs="EPSG:4326")
+
+    monkeypatch.setattr(osse, "compute_ground_track", fake_ground_track)
+    obs, _ = osse.compute_integrated_observation_swaths(
+        780, 0.0, pd.Series([T]), region=(0.0, 10.0, 0.0, 10.0), altitude_m=700_000, swath_width_m=1_450_000,
+        epoch=datetime(2005, 7, 18, tzinfo=timezone.utc), obs_sample_step_seconds=30, node_interval_hours=1,
+        node_window_mode="forward", track_chunk_size=500)
+    assert len(calls) == 1 and calls[0].equals(box(0, 0, 10, 10))      # the region as a lon/lat box
+    assert len(obs) == 1 and obs.geometry.iloc[0].equals(box(1, 1, 2, 2))
+    assert obs["node_time_key"].tolist() == ["2005-07-18 12:00"]
