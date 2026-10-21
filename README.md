@@ -147,7 +147,11 @@ Figure, table and section numbers refer to the current manuscript.
 
 ## Citation
 
-**TODO:** citation once published.
+If you use this code, please cite it; GitHub's "Cite this repository" button gives the reference (from `CITATION.cff`). The paper describing it is in preparation:
+
+> Esmaeili, N., and Grogan, P. T. *An Adaptable Graph Framework for Feature Identification and Tracking: Applications to Storm Cluster Evolution.* In preparation.
+
+Its full reference, and the DOI of the archived code, will be added here once the paper is published and the code is released. The sampling OSSE uses TAT-C (version 3.5.1, https://doi.org/10.5281/zenodo.22837697); the G5NR input data are NASA GMAO's (see *Data*).
 
 ## License
 

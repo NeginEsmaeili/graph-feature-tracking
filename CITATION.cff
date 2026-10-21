@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below. The paper describing it is in preparation; its reference will be added here once it is published."
+title: "GFT: Graph Framework for Feature Tracking"
+type: software
+authors:
+  - family-names: "Esmaeili"
+    given-names: "Negin"
+  - family-names: "Grogan"
+    given-names: "Paul T."
+    orcid: "https://orcid.org/0000-0001-8986-4806"
+version: "0.1.0"
+repository-code: "https://github.com/NeginEsmaeili/graph-feature-tracking"
+abstract: "A reusable graph-based framework for representing and tracking evolving geophysical features over time: feature instances, their temporal associations and their lineages (including splits and merges) are stored as a property graph in Neo4j. Demonstrated on convective storm clusters in a three-month GEOS-5 Nature Run subset, with a sampling observing system simulation experiment (OSSE)."
+keywords:
+  - "feature tracking"
+  - "property graph"
+  - "Neo4j"
+  - "storm clusters"
+  - "observing system simulation experiment"
