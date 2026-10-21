@@ -159,6 +159,36 @@ def test_whole_stage_speedups_are_also_per_repeat():
     assert eight["mean_total_sec"] == pytest.approx(20.0)
 
 
+
+def test_experiment_3_plots_are_saved_as_png_and_pdf(tmp_path, monkeypatch):
+    # With a folder, every plot is also saved there as PNG and PDF, named after what it shows;
+    # without one, nothing is written. (plt.show does nothing here: no window.)
+    import matplotlib.pyplot as plt
+    from src import benchmark
+    plt.switch_backend("Agg")
+    monkeypatch.setattr(plt, "show", lambda: None)
+    folder = tmp_path / "figures"
+    runs = pd.DataFrame([stage1_run("sequential_baseline", 1, 1, 10.0), stage1_run("sequential_baseline", 1, 2, 30.0),
+                         stage1_run(COARSE_GRAINED, 2, 1, 5.0), stage1_run(COARSE_GRAINED, 2, 2, 10.0)])
+    benchmark.plot_stage1_results(build_stage1_summary_table(build_stage1_analysis_run_table(runs, [COARSE_GRAINED])),
+                                  [COARSE_GRAINED], [1, 2], save_dir=str(folder))
+    curve = (np.array([1.0, 2.0]), np.array([0.1, 0.1]))
+    benchmark.plot_stage3_results({"fine": {k: curve for k in ("rt", "sp", "ef", "tp")}}, strategies=["fine"],
+                                  strategy_labels={"fine": "fine-grained chunking"}, n_jobs_values=[1, 2],
+                                  save_dir=str(folder))
+    rows = [dict(stage="Stage 1", repeat=r, n_jobs=n, total_sec=t, parallel_part_sec=t / 2, database_sec=t / 2,
+                 other_sec=0.0)
+            for r, (t1, t8) in enumerate([(40.0, 20.0), (60.0, 20.0)], start=1) for n, t in ((1, t1), (8, t8))]
+    benchmark.plot_whole_stage_results(build_whole_stage_summary(pd.DataFrame(rows)), [1, 8], save_dir=str(folder))
+    metrics = ("runtime", "speedup", "efficiency", "throughput")
+    names = ([f"stage1_{m}_w" for m in metrics] + [f"stage3_ages_{m}" for m in metrics]
+             + ["whole_stage_stage1_time", "whole_stage_stage1_speedup"])
+    expected = sorted(f"{n}.{ext}" for n in names for ext in ("png", "pdf"))
+    assert sorted(p.name for p in folder.iterdir()) == expected
+    benchmark.plot_whole_stage_results(build_whole_stage_summary(pd.DataFrame(rows)), [1, 8])     # no folder
+    assert sorted(p.name for p in folder.iterdir()) == expected
+    plt.close("all")
+
 def test_best_method_is_the_fastest_for_each_number_of_workers():
     summary = pd.DataFrame([dict(workload="w", n_jobs=4, method=FINE_GRAINED, mean_runtime_sec=9.0),
                             dict(workload="w", n_jobs=4, method=COARSE_GRAINED, mean_runtime_sec=5.0),

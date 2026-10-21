@@ -93,7 +93,7 @@ Your personal settings go in `.env`: copy `.env.example` to `.env` and fill in y
 | `GFT_EXPERIMENTS_MET_LOCAL` | the three-month data file for the experiments and the Reference Check |
 | `GFT_CONST_LOCAL` | grid for the cell areas (latitudes and longitudes); the data file itself works |
 | `GFT_NEO4J_DESKTOP_DATA_DIR` | Neo4j's data folder; Experiment 1 reads database sizes on disk from it |
-| `GFT_FIGURES_DIR` | where the lineage figure is saved (default `outputs/figures/`) |
+| `GFT_FIGURES_DIR` | where figures are saved: Figure 2 (Lineage Figure notebook) and, in its `experiment3/` folder, every Experiment 3 plot as PNG and PDF (default `outputs/figures/`) |
 | `GFT_OSSE_OUTPUT_DIR` | optional; OSSE tables and figures (default: `outputs/osse/` in the repository) |
 
 ## How to run
@@ -108,7 +108,7 @@ Open the notebooks in `scripts/` with the environment above as kernel and run th
 | 2 | `GFT Lineage Figure.ipynb` | reference graph | lineage figure in `GFT_FIGURES_DIR` | seconds | Figure 2 |
 | 3 | `GFT Reference Check.ipynb` (optional) | data files, reference graph | rebuilds `NEO4J_DB` | ~2 min | IDENTICAL / differences |
 | 4 | `GFT Experiment 1 and 2.ipynb` | reference graph, data file, Neo4j data folder | two comparison databases (created once) | a few minutes | whole-graph numbers (Section 4.6), Table 2, Table 3 |
-| 5 | `GFT Experiment 3.ipynb` | reference graph, data file | the whole-stage test rewrites `NEO4J_DB` | ~1–1.5 h with 7 repeats (Figures 5 and 6 ~15 min each, whole-stage test ~35 min) | Figures 5, 6, 7 |
+| 5 | `GFT Experiment 3.ipynb` | reference graph, data file | the whole-stage test rewrites `NEO4J_DB`; plots in `GFT_FIGURES_DIR/experiment3/` | ~1–1.5 h with 7 repeats (Figures 5 and 6 ~15 min each, whole-stage test ~35 min) | Figures 5, 6, 7 |
 | 6 | `OSSE.ipynb`: Step 1, Figure 3, Step 2, Figure 4 | reference graph | tables and figures in `outputs/osse/` | Step 2 ~15 min on 8 workers (TAT-C 3.5.1, ~6 s per design), the rest seconds | Section 4.7 numbers, Figure 3, Figure 4 and Section 4.8 |
 
 \* On the hardware above.
@@ -117,7 +117,7 @@ Notes:
 - **Database safety.** Every notebook only reads `NEO4J_EXPERIMENTS_DB`, except that Experiment 3 creates its lookup indexes if they are missing (indexes change speed, never results). The Reference Check and Experiment 3's whole-stage test refuse to rewrite the reference database.
 - **Experiment 1** compares the full graph with an empty database and a nodes-only database (Stage 1 only) to split the size on disk into node and edge storage; its comparison-databases cell creates those two once. Each stage's lookup index counts with the stage that creates it.
 - **OSSE.** Step 1 exports the Southwest storms and prints the subset numbers the paper reports; Step 2 runs all 1,152 satellite designs (144 LTANs × 8 true anomalies). TAT-C gets the Southwest box as a mask, so it only computes the swaths near it (the same storms are observed as without the mask, about 7 times faster). The observability ranges in the text are the minimum and maximum over LTANs of `node_fraction_mean` and `lineage_fraction_mean` in `stats_by_ltan_true_anomaly.csv`. All settings (region, orbit, swath, sampling) are in the notebook's Settings cell.
-- **Outputs.** The OSSE writes about 1 MB of tables and figures to `outputs/osse/`. The files of the paper's run are committed there, so after a rerun `git diff --stat outputs/osse` shows what changed (two files always do: the run times in `runtime_by_design_all_ltan_true_anomaly.csv` and the creation date inside the Figure 4 PDF). Everything else in `outputs/` is ignored by Git, including the four per-design tables that `SAVE_DETAILED_TABLES = True` adds (about 10 MB). The other notebooks show their tables and figures in the notebook; the lineage figure is also saved to `GFT_FIGURES_DIR`.
+- **Outputs.** The OSSE writes about 1 MB of tables and figures to `outputs/osse/`. The files of the paper's run are committed there, so after a rerun `git diff --stat outputs/osse` shows what changed (two files always do: the run times in `runtime_by_design_all_ltan_true_anomaly.csv` and the creation date inside the Figure 4 PDF). Everything else in `outputs/` is ignored by Git, including the four per-design tables that `SAVE_DETAILED_TABLES = True` adds (about 10 MB). The other notebooks show their tables and figures in the notebook; the lineage figure and every Experiment 3 plot are also saved to `GFT_FIGURES_DIR`.
 - **Long `Global_ID` names (Stage 3).** A merge joins the parents' `Global_ID`s, so a name doubles each time branches of a lineage split and merge again; on long or busy datasets it would grow too long to store (one week of full-resolution G5NR: ~80 million characters for one storm). Stage 3 therefore saves a name longer than 1,000 characters (`GLOBAL_ID_MAX_LENGTH` in `src/stage3.py`) as its first 30 characters + `...[n]`, where `n` keeps different long names apart. Shorter names and all `Root_ID`s are unchanged (in the paper's graph, 359 of 257,574 storms have a shortened name). The full names can always be rebuilt from the graph: `LineagePlotterEnhanced.full_names(root_id)` lists them for one lineage. The lineage figure draws names longer than 20 characters shortened (start…end) and prints their full names in a table below it (also saved as `<figure name>_full_names.csv`); for a lineage with only short names, like root 11, nothing extra is printed.
 
 ## Testing
@@ -126,7 +126,7 @@ Notes:
 pytest
 ```
 
-125 unit tests, about 5 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
+126 unit tests, about 5 seconds, no Neo4j, data files or network needed (the OSSE tests are skipped if TAT-C is not installed). They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/settings.py`.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 
@@ -143,7 +143,7 @@ Figure, table and section numbers refer to the current manuscript.
 | Table 2 (storage footprint) | Experiment 1 and 2, Experiment 1 | `storage.run_storage_experiment` |
 | Section 5.2 (construction time) | pipeline (each stage prints its time); Experiment 3, whole-stage test | `stage1.run_object_identification`, `stage2.run_event_association`, `stage3.run_lineage_assignment` |
 | Table 3 (query runtime) | Experiment 1 and 2, Experiment 2 | `query_runtime.run_query_runtime_experiment` |
-| Figures 5, 6, 7 (parallel scaling) | Experiment 3 | `benchmark.run_stage{1,2,3}_parallelization_experiment` |
+| Figures 5, 6, 7 (parallel scaling) | Experiment 3 (saved as `experiment3/stage1_speedup_*`, `stage2_speedup_*`, `stage3_ages_speedup`) | `benchmark.run_stage{1,2,3}_parallelization_experiment` |
 
 ## Citation
 
