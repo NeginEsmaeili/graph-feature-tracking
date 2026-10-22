@@ -228,7 +228,7 @@ def test_persistence_edge_types_share_one_figure_label():
     assert get_display_type("Split+Merged") == "Split+Merged"
 
 
-# ---------------- speedup tables (Experiment 3; paper Equation 5) ----------------
+# ---------------- speedup tables (Experiment 3; the paper's speedup equation) ----------------
 
 def stage1_run(method, n_jobs, repeat, runtime):
     return dict(workload="w", method=method, n_jobs=n_jobs, repeat=repeat, runtime_sec=runtime,
@@ -308,6 +308,54 @@ def test_only_the_named_experiment_3_plots_are_saved(tmp_path, monkeypatch):
     assert sorted(p.name for p in folder.iterdir()) == ["stage1_speedup_w.pdf", "stage1_speedup_w.png",
                                                         "stage3_ages_speedup.pdf", "stage3_ages_speedup.png"]
     assert len(shown) == 8                                                   # 4 Stage 1 + 4 Stage 3 plots
+    plt.close("all")
+
+
+def test_stage3_summary_table_gives_back_the_same_summary():
+    from src import benchmark
+    summary = {"fine": {"rt": (np.array([0.2, 0.9]), np.array([0.01, 0.05])),
+                        "sp": (np.array([1.0, 0.22]), np.array([0.0, 0.02])),
+                        "ef": (np.array([1.0, 0.11]), np.array([0.0, 0.01])),
+                        "tp": (np.array([5.0, 1.1]), np.array([0.2, 0.1]))}}
+    table = benchmark.stage3_summary_table(summary, [1, 2])
+    assert list(table["n_jobs"]) == [1, 2] and table.loc[1, "mean_speedup"] == 0.22
+    back, strategies, n_jobs_values = benchmark.stage3_summary_from_table(table)
+    assert (strategies, n_jobs_values) == (["fine"], [1, 2])
+    for key, (m, se) in summary["fine"].items():
+        assert np.array_equal(back["fine"][key][0], m) and np.array_equal(back["fine"][key][1], se)
+
+
+def test_experiment_3_figures_redrawn_from_the_saved_tables_are_the_same(tmp_path, monkeypatch):
+    # The CSV tables give back exactly the figures the experiment drew (same PNG bytes), so a
+    # figure can be redrawn without rerunning the experiment; without a folder nothing is saved.
+    import matplotlib.pyplot as plt
+    from src import benchmark
+    plt.switch_backend("Agg")
+    monkeypatch.setattr(plt, "show", lambda: None)
+    runs = pd.DataFrame([stage1_run("sequential_baseline", 1, 1, 10.0), stage1_run("sequential_baseline", 1, 2, 30.0),
+                         stage1_run(COARSE_GRAINED, 2, 1, 5.0), stage1_run(COARSE_GRAINED, 2, 2, 10.0)])
+    stage1 = build_stage1_summary_table(build_stage1_analysis_run_table(runs, [COARSE_GRAINED]))
+    stage3 = {"fine": {k: (np.array([1.0, 2.0 / 3.0]), np.array([0.1, 0.1 / 3.0])) for k in ("rt", "sp", "ef", "tp")}}
+    rows = [dict(stage="Stage 1", repeat=r, n_jobs=n, total_sec=t, parallel_part_sec=t / 2, database_sec=t / 2,
+                 other_sec=0.0)
+            for r, (t1, t8) in enumerate([(40.0, 20.0), (60.0, 21.0)], start=1) for n, t in ((1, t1), (8, t8))]
+    whole = build_whole_stage_summary(pd.DataFrame(rows))
+    names = ["stage1_speedup_w", "stage3_ages_speedup", "whole_stage_stage1_speedup"]
+    direct, tables, redrawn = (str(tmp_path / d) for d in ("direct", "tables", "redrawn"))
+
+    benchmark.plot_stage1_results(stage1, [COARSE_GRAINED], [1, 2], save_dir=direct, save_names=names)
+    benchmark.plot_stage3_results(stage3, strategies=["fine"], strategy_labels={"fine": "fine-grained chunking"},
+                                  n_jobs_values=[1, 2], save_dir=direct, save_names=names)
+    benchmark.plot_whole_stage_results(whole, [1, 8], save_dir=direct, save_names=names)
+    benchmark.save_tables(tables, {"stage1_summary": stage1, "whole_stage_summary": whole,
+                                   "stage3_ages_summary": benchmark.stage3_summary_table(stage3, [1, 2])})
+    benchmark.save_tables(None, {"never": stage1})                          # no folder: nothing written
+    benchmark.redraw_experiment3_figures(tables, save_dir=redrawn, save_names=names)
+
+    assert sorted(p.name for p in (tmp_path / "tables").iterdir()) == [
+        "stage1_summary.csv", "stage3_ages_summary.csv", "whole_stage_summary.csv"]
+    for name in names:
+        assert (tmp_path / "redrawn" / f"{name}.png").read_bytes() == (tmp_path / "direct" / f"{name}.png").read_bytes()
     plt.close("all")
 
 

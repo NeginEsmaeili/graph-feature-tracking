@@ -11,6 +11,9 @@ only count the results instead of sending them back to the main process;
 in Stage 3 the ages are sent back, as in the pipeline. The whole-stage
 test (run_whole_stage_scaling_experiment) times each full stage, database
 reads and writes included.
+
+With results_dir, each experiment also saves its result tables as CSV (save_tables), and
+redraw_experiment3_figures redraws the figures from them without rerunning anything.
 """
 from __future__ import annotations
 
@@ -188,12 +191,14 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
                                           medium_time_steps_per_task: int,
                                           return_full_records: bool,
                                           figure_dir: str | None = None,
-                                          figure_names: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                                          figure_names: list[str] | None = None,
+                                          results_dir: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Figure 5: times Stage 1's computation for every workload ({name: {"start", "end"}}),
     chunking method and number of workers, n_repeats times each (plus the one-worker baseline),
     prints the tables, draws the figures (also saved in figure_dir, if given; only those named in
     figure_names, if given: plot_stage1_results) and returns (actual_run_df, analysis_run_df,
-    summary_df, best_df)."""
+    summary_df, best_df). With results_dir, the runs and the summary are also saved there as
+    stage1_runs.csv and stage1_summary.csv (save_tables)."""
     print("Computing analytic (spherical) cell areas...")
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
     const_area = weights_flat.reshape(nlat, nlon)   # same analytic areas the pipeline's Stage 1 uses
@@ -319,6 +324,7 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
     best_df = get_best_methods(summary_df)
     print(best_df.to_string(index=False))
 
+    save_tables(results_dir, {"stage1_runs": actual_run_df, "stage1_summary": summary_df})
     plot_stage1_results(summary_df, methods, n_jobs_values, save_dir=figure_dir, save_names=figure_names)
 
     return actual_run_df, analysis_run_df, summary_df, best_df
@@ -636,10 +642,12 @@ def run_stage2_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
                                           n_jobs_values: list[int], n_repeats: int,
                                           medium_pairs_per_task: int,
                                           figure_dir: str | None = None,
-                                          figure_names: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                                          figure_names: list[str] | None = None,
+                                          results_dir: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Figure 6: as run_stage1_parallelization_experiment, for Stage 2 (time-step pairs instead of
     time steps; nodes are read from `database`, nothing is written; figures also saved in
-    figure_dir, if given; only those named in figure_names, if given). Returns (actual_run_df,
+    figure_dir, if given; only those named in figure_names, if given; tables saved in results_dir
+    as stage2_runs.csv and stage2_summary.csv, if given). Returns (actual_run_df,
     analysis_run_df, summary_df, best_df)."""
     print("\n============================================================")
     print("Stage 2 parallelization strategy experiment")
@@ -765,6 +773,7 @@ def run_stage2_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
     print("============================================================")
     print(best_df.to_string(index=False))
 
+    save_tables(results_dir, {"stage2_runs": actual_run_df, "stage2_summary": summary_df})
     plot_stage2_results(summary_df, methods, n_jobs_values, save_dir=figure_dir, save_names=figure_names)
 
     return actual_run_df, analysis_run_df, summary_df, best_df
@@ -1015,12 +1024,15 @@ def set_mean_metric_ylim(ax: Axes, metric_values: list[tuple[np.ndarray, np.ndar
 
 def run_stage3_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
                                           database: str, n_repeats_3a: int, n_jobs_values: list[int],
-                                          n_repeats: int, strategies: list[str], medium_roots_per_task: int
+                                          n_repeats: int, strategies: list[str], medium_roots_per_task: int,
+                                          results_dir: str | None = None
                                           ) -> tuple[dict[str, dict], dict[str, np.ndarray]]:
     """
     Reads the whole graph once, times 3A (serial lineage assignment), then
     benchmarks 3B (age computation, compute-only, no DB writes) for each
     chunking strategy and number of workers. Returns (summary, runtime).
+    With results_dir, the 3A times and the 3B runs and summary are also saved there as
+    stage3_lineage_runs.csv, stage3_ages_runs.csv and stage3_ages_summary.csv (save_tables).
     """
     # ======================== RUN STAGE 3A ========================
     neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
@@ -1150,6 +1162,15 @@ def run_stage3_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
         "\nNote: if mean speedup is below 1, parallel overhead is larger than the "
         "compute-only workload for that chunking strategy."
     )
+
+    save_tables(results_dir, {
+        "stage3_lineage_runs": pd.DataFrame({"repeat": np.arange(1, n_repeats_3a + 1), "runtime_sec": a_times}),
+        "stage3_ages_runs": pd.DataFrame([
+            {"strategy": st, "repeat": rep + 1, "n_jobs": p, "runtime_sec": float(runtime[st][rep, pi])}
+            for st in strategies for rep in range(n_repeats) for pi, p in enumerate(n_jobs_values)
+        ]),
+        "stage3_ages_summary": stage3_summary_table(summary, n_jobs_values),
+    })
 
     return summary, runtime
 
@@ -1282,11 +1303,13 @@ DATABASE_PARTS = {
 def run_whole_stage_scaling_experiment(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
                                        neo4j_password: str, database: str, protected_databases: list[str],
                                        n_jobs_values: list[int], n_repeats: int, stage1_settings: dict,
-                                       stage2_settings: dict, stage3_settings: dict
+                                       stage2_settings: dict, stage3_settings: dict,
+                                       results_dir: str | None = None
                                        ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Runs Stage 1, 2 and 3 end to end (database included) n_repeats times for
-    each number of workers, and returns (runs_df, summary_df).
+    each number of workers, and returns (runs_df, summary_df). With results_dir, both are
+    also saved there as whole_stage_runs.csv and whole_stage_summary.csv (save_tables).
 
     This REWRITES the whole graph in `database`, so it refuses to run on any
     name in protected_databases (the reference graph the other experiments read).
@@ -1347,6 +1370,8 @@ def run_whole_stage_scaling_experiment(start: datetime, end: datetime, *, neo4j_
     print("Mean ± standard error over repeated runs; speedup relative to n_jobs=1")
     print("============================================================")
     print(summary_df.to_string(index=False))
+
+    save_tables(results_dir, {"whole_stage_runs": runs_df, "whole_stage_summary": summary_df})
 
     return runs_df, summary_df
 
@@ -1425,3 +1450,85 @@ def plot_whole_stage_results(summary_df: pd.DataFrame, n_jobs_values: list[int],
         plt.grid(True)
         plt.legend()
         show_and_save(f"whole_stage_{tag}_speedup", save_dir, save_names)
+
+
+# ==========================================================
+# RESULT TABLES: saved as CSV, and the figures redrawn from them
+# ==========================================================
+
+# Stage 3B metric keys (as in plot_stage3_results) and their column names in stage3_ages_summary.csv
+STAGE3_METRICS = {"rt": "runtime_sec", "sp": "speedup", "ef": "efficiency", "tp": "throughput_nodes_per_sec"}
+
+
+def save_tables(results_dir: str | None, tables: dict[str, pd.DataFrame]) -> None:
+    """With results_dir, saves each table as <results_dir>/<name>.csv (the folder is created if
+    needed), so the numbers behind the figures are kept and the figures can be redrawn from them
+    (redraw_experiment3_figures). Without results_dir, does nothing."""
+    if results_dir is None:
+        return
+    os.makedirs(results_dir, exist_ok=True)
+    for name, table in tables.items():
+        path = os.path.join(results_dir, f"{name}.csv")
+        table.to_csv(path, index=False)
+        print(f"Saved: {path}")
+
+
+def stage3_summary_table(summary: dict[str, dict], n_jobs_values: list[int]) -> pd.DataFrame:
+    """The Stage 3B summary (run_stage3_parallelization_experiment) as a table: one row per
+    strategy and number of workers, with a mean_<metric> and a stderr_<metric> column per metric."""
+    rows = []
+    for st, metrics in summary.items():
+        for i, p in enumerate(n_jobs_values):
+            row = {"strategy": st, "n_jobs": p}
+            for key, col in STAGE3_METRICS.items():
+                m, se = metrics[key]
+                row[f"mean_{col}"] = float(m[i])
+                row[f"stderr_{col}"] = float(se[i])
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def stage3_summary_from_table(table: pd.DataFrame) -> tuple[dict[str, dict], list[str], list[int]]:
+    """Inverse of stage3_summary_table: (summary, strategies, n_jobs_values), as
+    plot_stage3_results takes them."""
+    strategies = list(pd.unique(table["strategy"]))
+    n_jobs_values = sorted(int(p) for p in pd.unique(table["n_jobs"]))
+    summary = {}
+    for st in strategies:
+        sub = table[table["strategy"] == st].sort_values("n_jobs")
+        summary[st] = {key: (sub[f"mean_{col}"].to_numpy(), sub[f"stderr_{col}"].to_numpy())
+                       for key, col in STAGE3_METRICS.items()}
+    return summary, strategies, n_jobs_values
+
+
+def redraw_experiment3_figures(results_dir: str, *, save_dir: str | None = None,
+                               save_names: list[str] | None = None) -> None:
+    """Redraws Experiment 3's figures from the CSV tables in results_dir (save_tables), in
+    seconds and without rerunning anything -- e.g. after changing a plot's title or font. With
+    save_dir, saves them as the experiment does (only those named in save_names, if given).
+    Missing tables are skipped with a note."""
+    def read(name: str) -> pd.DataFrame | None:
+        path = os.path.join(results_dir, f"{name}.csv")
+        if not os.path.exists(path):
+            print(f"Not found, skipped: {path}")
+            return None
+        return pd.read_csv(path, float_precision="round_trip")   # numbers exactly as saved
+
+    for name, plot in (("stage1_summary", plot_stage1_results), ("stage2_summary", plot_stage2_results)):
+        table = read(name)
+        if table is not None:
+            methods = [m for m in (FINE_GRAINED, MEDIUM_GRAINED, COARSE_GRAINED) if m in set(table["method"])]
+            n_jobs_values = sorted(int(p) for p in pd.unique(table["n_jobs"]))
+            plot(table, methods, n_jobs_values, save_dir=save_dir, save_names=save_names)
+
+    table = read("stage3_ages_summary")
+    if table is not None:
+        summary, strategies, n_jobs_values = stage3_summary_from_table(table)
+        plot_stage3_results(summary, strategies=strategies,
+                            strategy_labels={st: f"{st}-grained chunking" for st in strategies},
+                            n_jobs_values=n_jobs_values, save_dir=save_dir, save_names=save_names)
+
+    table = read("whole_stage_summary")
+    if table is not None:
+        n_jobs_values = sorted(int(p) for p in pd.unique(table["n_jobs"]))
+        plot_whole_stage_results(table, n_jobs_values, save_dir=save_dir, save_names=save_names)
