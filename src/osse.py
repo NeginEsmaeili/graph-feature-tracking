@@ -988,8 +988,10 @@ def plot_temporal_lineage_age_density_shifted_linear(
     y_step_min: int = Y_STEP_MIN,
     y_data_max: int = Y_DATA_MAX,
     y_padding: int = Y_PADDING,
+    figure_dir: str | None = None,
 ) -> None:
-    """Figure 3. df: output of lineage_age_points."""
+    """Figure 3. df: output of lineage_age_points. With figure_dir, a copy is also saved there as
+    FIG3_PNG (the folder that collects the paper's figures)."""
     if df.empty:
         raise RuntimeError("Input dataframe is empty.")
 
@@ -1136,6 +1138,9 @@ def plot_temporal_lineage_age_density_shifted_linear(
     if output_path:
         fig.savefig(output_path, dpi=300, bbox_inches="tight")
         print(f"Saved figure to: {output_path}")
+    if figure_dir:
+        os.makedirs(figure_dir, exist_ok=True)
+        fig.savefig(os.path.join(figure_dir, FIG3_PNG), dpi=300, bbox_inches="tight")
 
     plt.show()
 
@@ -1146,10 +1151,11 @@ def plot_temporal_lineage_age_density_shifted_linear(
 
 def plot_node_observability_by_ltan(summary_df: pd.DataFrame, stats_df: pd.DataFrame, *,
                                     desirable_regions: list[tuple[float, float, str]],
-                                    png_path: str, pdf_path: str) -> None:
+                                    png_path: str, pdf_path: str, figure_dir: str | None = None) -> None:
     """Figure 4: mean observed node fraction over the true anomalies (with +/-1 standard
     error band) and the true-anomaly-0 design, by LTAN. desirable_regions: list of
-    (start_hour, end_hour, label) shaded on the plot."""
+    (start_hour, end_hour, label) shaded on the plot. With figure_dir, copies are also saved
+    there as FIG4_PNG and FIG4_PDF (the folder that collects the paper's figures)."""
     summary_df = summary_df.sort_values(["LTAN_min", "true_anomaly_deg"]).copy()
     stats_df = stats_df.sort_values("LTAN_min").copy()
 
@@ -1288,6 +1294,10 @@ def plot_node_observability_by_ltan(summary_df: pd.DataFrame, stats_df: pd.DataF
 
     fig.savefig(png_path, dpi=300, bbox_inches="tight")
     fig.savefig(pdf_path, bbox_inches="tight")
+    if figure_dir:
+        os.makedirs(figure_dir, exist_ok=True)
+        fig.savefig(os.path.join(figure_dir, FIG4_PNG), dpi=300, bbox_inches="tight")
+        fig.savefig(os.path.join(figure_dir, FIG4_PDF), bbox_inches="tight")
 
     plt.show()
 

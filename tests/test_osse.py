@@ -18,6 +18,7 @@ from shapely.geometry import box                          # noqa: E402
 from tatc import utils                                    # noqa: E402
 
 from src.osse import (                                    # noqa: E402
+    FIG3_PNG, FIG4_PDF, FIG4_PNG, plot_node_observability_by_ltan, plot_temporal_lineage_age_density_shifted_linear,
     TRUTH_NODES_CSV, add_lineage_lifetime_to_observed_lineages, build_sample_times_for_node_interval,
     compute_stats_by_ltan, compute_truth_lineage_table, create_single_sso_satellite, hour_of_day_decimal,
     lineage_observation_table, load_truth_storms,
@@ -136,6 +137,30 @@ def test_per_ltan_mean_standard_error_and_true_anomaly_zero():
     assert row["lineage_fraction_sem"] == pytest.approx(0.0)
     assert row["ta0_node_fraction"] == pytest.approx(0.1)
     assert row["ta0_minus_mean_node_fraction_percent_points"] == pytest.approx(-15.0)
+
+
+def test_figures_3_and_4_are_also_saved_in_the_figure_folder(tmp_path, monkeypatch):
+    # With figure_dir, Figures 3 and 4 are also saved there: same file names, same PNG bytes.
+    import matplotlib.pyplot as plt
+    plt.switch_backend("Agg")
+    monkeypatch.setattr(plt, "show", lambda: None)
+    out, figs = tmp_path / "osse", tmp_path / "figures" / "osse"
+    out.mkdir()
+    pts = lineage_age_points(pd.DataFrame({
+        "Root_ID": ["1", "1", "2"], "time": ["2005-07-18 18:00", "2005-07-18 19:00", "2005-07-19 00:30"],
+        "absolute_age_min": [0.0, 60.0, 0.0]}))
+    plot_temporal_lineage_age_density_shifted_linear(pts, title="t", output_path=str(out / FIG3_PNG),
+                                                     figure_dir=str(figs))
+    summary = pd.DataFrame({
+        "LTAN_min": [0, 0, 600, 600], "true_anomaly_deg": [0.0, 180.0, 0.0, 180.0],
+        "node_observation_fraction": [0.1, 0.2, 0.3, 0.4], "lineage_observation_fraction": [0.2, 0.3, 0.4, 0.5],
+        "observed_nodes": [1, 2, 3, 4], "observed_lineages": [1, 2, 3, 4]})
+    plot_node_observability_by_ltan(summary, compute_stats_by_ltan(summary), desirable_regions=[(2.0, 7.0, "r")],
+                                    png_path=str(out / FIG4_PNG), pdf_path=str(out / FIG4_PDF), figure_dir=str(figs))
+    assert sorted(p.name for p in figs.iterdir()) == sorted([FIG3_PNG, FIG4_PNG, FIG4_PDF])
+    for name in (FIG3_PNG, FIG4_PNG):
+        assert (figs / name).read_bytes() == (out / name).read_bytes()
+    plt.close("all")
 
 
 def test_figure_3_time_axis_starts_at_18_utc():
