@@ -9,8 +9,9 @@ __pycache__/
 data/
 *.bsp
 # Tables and figures made by the notebooks; recreate them by running the notebooks.
-# Exception: the OSSE tables and figures of the paper's run (outputs/osse/, ~1 MB) are committed
-# (added with git add -f), so a rerun can be compared with them; any other new file stays ignored.
+# Exceptions: the OSSE tables and figures (outputs/osse/, ~1 MB) and the Experiment 3 result tables
+# (outputs/experiment3/, ~70 KB) of the paper's run are committed (added with git add -f), so a
+# rerun can be compared with them; any other new file stays ignored.
 outputs/
 
 # Personal config (Phase 1)
