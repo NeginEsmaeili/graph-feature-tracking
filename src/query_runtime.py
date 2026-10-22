@@ -1,14 +1,15 @@
 """Query runtime on the constructed graph (Experiment 2).
 
 Four representative queries over the stored graph, each run n_trials times; the
-median time per query is reported. Each query uses a different access pattern:
-  Q1  count the storm objects at one time step
+median time per query is reported. Each query uses a different access pattern
+(in brackets: the analysis task's name in the paper):
+  Q1  count the storm objects at one time step [global snapshot count]
   Q2  storms (grouped by Global_ID) inside a box during a time window, with their
-      first and last time in that window
+      first and last time in that window [regional lineage durations]
   Q3  storm objects whose total weighted precipitation exceeds the mean over all
-      storm objects
+      storm objects [attribute-threshold filtering]
   Q4  storm objects inside a box, with the velocity of their incoming edge(s) and
-      their maximum precipitation
+      their maximum precipitation [regional kinematic retrieval]
 """
 from __future__ import annotations
 
@@ -142,7 +143,7 @@ def run_query_runtime_experiment(*, neo4j_uri: str, neo4j_user: str, neo4j_passw
 
     box_text = f"lon {lon_min} to {lon_max}, lat {lat_min} to {lat_max}"
     questions = [
-        f"Q1 — How many storm clusters exist globally at time {q1_time}?",
+        f"Q1 — How many storm objects exist globally at time {q1_time}?",
         f"Q2 — Which storms (Global_ID) are in the box ({box_text}) between {q2_start} and {q2_end}, "
         f"and how long is each one there?",
         f"Q3 — Which storm objects have Total_Weighted_Precipitation above the mean over all storm objects "
@@ -154,6 +155,8 @@ def run_query_runtime_experiment(*, neo4j_uri: str, neo4j_user: str, neo4j_passw
 
     summary_df = pd.DataFrame({
         "Question #": [1, 2, 3, 4],
+        "Analysis task": ["Global snapshot count", "Regional lineage durations", "Attribute-threshold filtering",
+                          "Regional kinematic retrieval"],
         "Question": questions,
         "Query Time (s) (median)": [f"{round(m, 2):.2f}" for m in medians],
         "Median (ms)": [round(1000 * m, 1) for m in medians],

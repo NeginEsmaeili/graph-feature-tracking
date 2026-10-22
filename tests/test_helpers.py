@@ -1,12 +1,15 @@
 """Helpers used by the experiments: work splitting and statistics (src/benchmark.py),
-storage counting (src/storage.py), query timing (src/query_runtime.py), time parsing
+storage counting and the comparison databases (src/storage.py), query timing (src/query_runtime.py), time parsing
 (src/neo4j_client.py) and edge-type grouping in the lineage figure (src/plotting.py)."""
 from datetime import datetime, timedelta
 
+import neo4j
 import numpy as np
 import pandas as pd
 import pytest
 
+import src.stage1
+import src.storage
 from src.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_stage1_analysis_run_table,
                            build_stage1_summary_table, build_time_pairs, build_whole_stage_summary,
                            get_best_methods, make_pair_chunks, make_root_chunks, make_time_chunks, mean_se,
@@ -14,7 +17,8 @@ from src.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_s
 from src.neo4j_client import parse_time
 from src.plotting import get_display_type
 from src.query_runtime import median_query_time
-from src.storage import database_store_bytes, folder_size_bytes, humanize_bytes, property_payload
+from src.storage import (build_storage_comparison_databases, check_comparison_databases, database_store_bytes,
+                         folder_size_bytes, humanize_bytes, property_payload, run_storage_experiment)
 
 
 # ---------------- work splitting (Experiment 3) ----------------
@@ -90,6 +94,101 @@ def test_humanize_bytes():
     assert humanize_bytes(512) == "512.00 B"
     assert humanize_bytes(1536) == "1.50 KB"
     assert humanize_bytes(5 * 1024 ** 2) == "5.00 MB"
+
+
+class FakeGraphDatabase:
+    """Stands in for neo4j.GraphDatabase and its driver: records each query as (database, query)
+    and answers the count queries from counts {database: (nodes, relationships)}."""
+
+    def __init__(self, counts=None):
+        self.queries = []
+        self.counts = counts or {}
+
+    def driver(self, uri, auth):
+        return self
+
+    def session(self, database):
+        fake = self
+
+        class Result:
+            def consume(self):
+                pass
+
+            def single(self):
+                nodes, relationships = fake.counts[database]
+                return {"n": nodes, "r": relationships}
+
+        class Session:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def run(self, query, **params):
+                fake.queries.append((database, query))
+                return Result()
+        return Session()
+
+    def close(self):
+        pass
+
+
+COMPARISON = dict(neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", n_jobs=1, stage1_settings={})
+
+
+def test_comparison_databases_are_deleted_and_recreated_on_every_run(monkeypatch):
+    fake = FakeGraphDatabase()
+    monkeypatch.setattr(neo4j, "GraphDatabase", fake)
+    monkeypatch.setattr(src.stage1, "run_object_identification",
+                        lambda start, end, database, **kw: fake.queries.append((database, "Stage 1")))
+    build_storage_comparison_databases(datetime(2005, 7, 18), datetime(2005, 7, 19), empty_db="empty",
+                                       nodes_db="nodes", protected_databases=["full"], **COMPARISON)
+    assert fake.queries == [
+        ("system", "DROP DATABASE empty IF EXISTS WAIT"), ("system", "CREATE DATABASE empty WAIT"),
+        ("system", "DROP DATABASE nodes IF EXISTS WAIT"), ("system", "CREATE DATABASE nodes WAIT"),
+        ("nodes", "Stage 1"),                                   # only the nodes-only database is written
+        ("empty", "CALL db.checkpoint()"), ("nodes", "CALL db.checkpoint()"),
+    ]
+
+
+def test_comparison_databases_never_touch_the_full_graph(monkeypatch):
+    fake = FakeGraphDatabase()
+    monkeypatch.setattr(neo4j, "GraphDatabase", fake)
+    with pytest.raises(ValueError, match="protected"):
+        build_storage_comparison_databases(datetime(2005, 7, 18), datetime(2005, 7, 19), empty_db="empty",
+                                           nodes_db="full", protected_databases=["full"], **COMPARISON)
+    assert fake.queries == []
+
+
+def test_storage_split_stops_when_the_databases_cannot_be_compared():
+    ok = {"empty": (0, 0), "nodes": (257_574, 0), "full": (257_574, 99_515)}
+    check_comparison_databases(ok, db_empty="empty", db_nodes="nodes", db_full="full")      # no error
+    for bad in ({"nodes": (0, 0)},              # nodes-only database still empty
+                {"nodes": (250_000, 0)},        # built for another time window
+                {"nodes": (257_574, 5)},        # holds relationships
+                {"empty": (3, 0)}):             # "empty" database is not empty
+        with pytest.raises(ValueError, match="cannot split the storage"):
+            check_comparison_databases({**ok, **bad}, db_empty="empty", db_nodes="nodes", db_full="full")
+
+
+def test_storage_experiment_checkpoints_and_checks_before_measuring(monkeypatch, tmp_path):
+    fake = FakeGraphDatabase(counts={"empty": (0, 0), "nodes": (0, 0), "full": (257_574, 99_515)})
+
+    class FakeClient:
+        def __init__(self, uri, user, password, database):
+            self.driver = fake
+
+        def close(self):
+            pass
+    monkeypatch.setattr(src.storage, "Neo4jClient", FakeClient)
+    raw = tmp_path / "raw.nc4"
+    raw.write_bytes(b"0")
+    with pytest.raises(ValueError, match="nodes holds 0 nodes"):
+        run_storage_experiment(str(raw), neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p",
+                               data_dir=str(tmp_path), db_empty="empty", db_nodes="nodes", db_full="full")
+    assert [q for q in fake.queries if "checkpoint" in q[1]] == [
+        ("empty", "CALL db.checkpoint()"), ("nodes", "CALL db.checkpoint()"), ("full", "CALL db.checkpoint()")]
 
 
 # ---------------- query timing (Experiment 2) ----------------

@@ -2,8 +2,10 @@
 
 graph_summary()                       whole-graph numbers the paper reports (nodes, edges,
                                       lineages, lineage sizes, degree, time span, size on disk)
-build_storage_comparison_databases()  creates the two databases the storage breakdown compares
-                                      the full graph with: an empty one and a nodes-only one
+build_storage_comparison_databases()  deletes and recreates, on every run, the two databases the
+                                      storage breakdown compares the full graph with: an empty
+                                      one and a nodes-only one
+check_comparison_databases()          stops when the three databases cannot be compared
 describe_raw_dataset()                size and contents of the raw gridded input file
 run_storage_experiment()              graph vs raw file: database sizes, node/edge split,
                                       property payload and Neo4j file breakdown
@@ -15,6 +17,11 @@ Stage 1's Time index); edge storage = full graph - nodes-only database, so
 everything Stages 2 and 3 add (edges, lineage IDs, ages, the app_id and Root_ID
 indexes) is counted under edges. Each stage's lookup index counts with the stage
 that creates it.
+
+All three databases must be fresh: built once into a newly created database. Deleting
+data from a Neo4j database, or writing the graph into it again, leaves unused space in
+its store files, so it looks bigger than its graph. Each database is checkpointed before
+it is measured, so its store files hold all of its data.
 """
 from __future__ import annotations
 
@@ -58,6 +65,21 @@ def database_store_bytes(data_dir: str, db_name: str) -> int:
     return folder_size_bytes(os.path.join(data_dir, "databases", db_name))
 
 
+def checkpoint(driver, database: str) -> None:
+    """Makes Neo4j write everything it still holds in memory for database to its store files
+    (CALL db.checkpoint()), so their size on disk counts all of its data. Changes no data."""
+    with driver.session(database=database) as s:
+        s.run("CALL db.checkpoint()").consume()
+
+
+def database_counts(driver, database: str) -> tuple[int, int]:
+    """(nodes, relationships) in database, whatever their labels and types."""
+    with driver.session(database=database) as s:
+        nodes = s.run("MATCH (n) RETURN count(n) AS n").single()["n"]
+        relationships = s.run("MATCH ()-[r]->() RETURN count(r) AS r").single()["r"]
+    return nodes, relationships
+
+
 # ==========================================================
 # GRAPH SUMMARY
 # ==========================================================
@@ -66,11 +88,13 @@ def graph_summary(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, datab
                   data_dir: str) -> pd.DataFrame:
     """Whole-graph numbers the paper reports, as a (Metric, Value) table: nodes, edges,
     lineages (Root_ID), mean lineage size, mean out-degree, lineage-size distribution,
-    largest lineage, time span, and size on disk. Read-only on the database."""
+    largest lineage, time span, and size on disk. Changes no data: it reads the database and
+    checkpoints it before measuring its size on disk."""
     neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
     try:
         counts = neo.read_graph_counts()
         sizes = neo.read_lineage_sizes()
+        checkpoint(neo.driver, database)
     finally:
         neo.close()
 
@@ -112,14 +136,16 @@ def graph_summary(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, datab
 
 def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
                                        neo4j_password: str, empty_db: str, nodes_db: str,
-                                       protected_databases: list[str], rebuild: bool,
+                                       protected_databases: list[str],
                                        n_jobs: int, stage1_settings: dict) -> None:
-    """Creates the two databases run_storage_experiment compares the full graph with:
-    empty_db (a new, empty database) and nodes_db (a new database holding only the Stage 1
-    storm-object nodes from start to end, built by run_object_identification with stage1_settings, which also
-    creates Stage 1's Time index). A database that already exists is left as it is unless
-    rebuild is True. Refuses any name in protected_databases. Each new database is
-    checkpointed so its store files on disk hold all of its data."""
+    """Deletes (if they exist) and creates again, on every call, the two databases
+    run_storage_experiment compares the full graph with: empty_db (a new, empty database) and
+    nodes_db (a new database holding only the Stage 1 storm-object nodes from start to end,
+    built by run_object_identification with stage1_settings, which also creates Stage 1's Time
+    index). They are always rebuilt because a database that has been written before keeps
+    unused space in its store files; DROP DATABASE deletes those files. Refuses any name in
+    protected_databases. Both databases are checkpointed so their store files on disk hold
+    all of their data."""
     from neo4j import GraphDatabase
     from src.stage1 import run_object_identification
 
@@ -132,33 +158,42 @@ def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_
     driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
     try:
         with driver.session(database="system") as s:
-            existing = {r["name"] for r in s.run("SHOW DATABASES YIELD name").data()}
-
-        to_build = [name for name in (empty_db, nodes_db) if rebuild or name not in existing]
-        for name in (empty_db, nodes_db):
-            if name not in to_build:
-                print(f"{name}: already exists, left as it is (set rebuild=True to recreate it).")
-        if not to_build:
-            return
-
-        with driver.session(database="system") as s:
-            for name in to_build:
+            for name in (empty_db, nodes_db):
                 s.run(f"DROP DATABASE {name} IF EXISTS WAIT").consume()
                 s.run(f"CREATE DATABASE {name} WAIT").consume()
-                print(f"{name}: created (empty).")
+                print(f"{name}: deleted (if it existed) and created again, empty.")
 
-        if nodes_db in to_build:
-            print(f"{nodes_db}: writing Stage 1 nodes ...")
-            run_object_identification(start, end, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
-                                      neo4j_password=neo4j_password, database=nodes_db, n_jobs=n_jobs,
-                                      **stage1_settings)
+        print(f"{nodes_db}: writing Stage 1 nodes ...")
+        run_object_identification(start, end, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                                  neo4j_password=neo4j_password, database=nodes_db, n_jobs=n_jobs,
+                                  **stage1_settings)
 
-        for name in to_build:
-            with driver.session(database=name) as s:
-                s.run("CALL db.checkpoint()").consume()
-        print("Checkpointed:", ", ".join(to_build))
+        for name in (empty_db, nodes_db):
+            checkpoint(driver, name)
+        print(f"Checkpointed: {empty_db}, {nodes_db}")
     finally:
         driver.close()
+
+
+def check_comparison_databases(counts: dict[str, tuple[int, int]], *, db_empty: str, db_nodes: str,
+                               db_full: str) -> None:
+    """Stops when the three databases cannot be compared; counts gives each one's (nodes,
+    relationships). db_empty must be empty, and db_nodes must hold exactly as many nodes as
+    the full graph (Stages 2 and 3 add no nodes) and no relationships. Otherwise db_nodes is
+    still empty, or was built for another time window or with other Stage 1 settings."""
+    problems = []
+    if counts[db_empty] != (0, 0):
+        problems.append(f"{db_empty} must be empty but holds {counts[db_empty][0]:,} nodes and "
+                        f"{counts[db_empty][1]:,} relationships")
+    nodes, relationships = counts[db_nodes]
+    full_nodes = counts[db_full][0]
+    if nodes != full_nodes or relationships != 0:
+        problems.append(f"{db_nodes} holds {nodes:,} nodes and {relationships:,} relationships, but must hold "
+                        f"exactly the full graph's ({db_full}) {full_nodes:,} nodes and no relationships")
+    if problems:
+        raise ValueError("Experiment 1 cannot split the storage: " + "; ".join(problems) + ". Run the "
+                         "comparison-databases cell, which rebuilds both, with the time window and Stage 1 "
+                         "settings the full graph was built with.")
 
 
 # ==========================================================
@@ -198,24 +233,35 @@ def run_storage_experiment(raw_path: str, *, neo4j_uri: str, neo4j_user: str, ne
                            data_dir: str, db_empty: str, db_nodes: str, db_full: str) -> dict:
     """Storage of the full graph (db_full) against the raw gridded file. Returns a dict of
     tables -- "summary", "node_properties", "edge_properties", "files" -- and "values"
-    (the sizes plot_storage_comparison draws). Read-only on the databases."""
+    (the sizes plot_storage_comparison draws). Changes no data: it checkpoints the three
+    databases first, so their store files hold all of their data, and stops if they cannot
+    be compared (check_comparison_databases)."""
     raw_size_mb = os.path.getsize(raw_path) / MB
+
+    neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, db_full)
+    try:
+        counts = {}
+        for db in (db_empty, db_nodes, db_full):
+            checkpoint(neo.driver, db)
+            counts[db] = database_counts(neo.driver, db)
+    finally:
+        neo.close()
+    check_comparison_databases(counts, db_empty=db_empty, db_nodes=db_nodes, db_full=db_full)
 
     empty_mb = database_store_bytes(data_dir, db_empty) / MB
     nodes_mb = database_store_bytes(data_dir, db_nodes) / MB
     full_mb = database_store_bytes(data_dir, db_full) / MB
 
     print("\n--- SANITY CHECK ---")
-    print(f"EMPTY DB ({db_empty}): {empty_mb:.2f} MB")
-    print(f"NODES DB ({db_nodes}): {nodes_mb:.2f} MB")
-    print(f"FULL  DB ({db_full}): {full_mb:.2f} MB")
+    for label, db, mb in (("EMPTY", db_empty, empty_mb), ("NODES", db_nodes, nodes_mb), ("FULL ", db_full, full_mb)):
+        print(f"{label} DB ({db}): {mb:.2f} MB, {counts[db][0]:,} nodes, {counts[db][1]:,} relationships")
 
     # Physical sizes: differences between the three databases
     node_physical_mb = nodes_mb - empty_mb
     edge_physical_mb = full_mb - nodes_mb
     overhead_mb = empty_mb
 
-    compression_ratio = raw_size_mb / full_mb
+    raw_to_graph_ratio = raw_size_mb / full_mb
 
     node_pct_db = (node_physical_mb / full_mb) * 100
     edge_pct_db = (edge_physical_mb / full_mb) * 100
@@ -238,24 +284,24 @@ def run_storage_experiment(raw_path: str, *, neo4j_uri: str, neo4j_user: str, ne
 
     summary_table = pd.DataFrame([
         ["Raw NetCDF size (MB)", round(raw_size_mb, 2)],
-        ["Graph DB size (MB)", round(full_mb, 2)],
+        ["Graph database size (MB)", round(full_mb, 2)],
 
         ["Node physical size (MB)", round(node_physical_mb, 2)],
-        ["Node % of DB", f"{round(node_pct_db,2)} %"],
+        ["Node share of database", f"{round(node_pct_db,2)} %"],
 
         ["Edge physical size (MB)", round(edge_physical_mb, 2)],
-        ["Edge % of DB", f"{round(edge_pct_db,2)} %"],
+        ["Edge share of database", f"{round(edge_pct_db,2)} %"],
 
-        ["DB overhead (MB)", round(overhead_mb, 2)],
-        ["Overhead % of DB", f"{round(overhead_pct,2)} %"],
+        ["Database overhead (MB)", round(overhead_mb, 2)],
+        ["Overhead share of database", f"{round(overhead_pct,2)} %"],
 
         ["Node logical size (MB)", round(node_logical_mb, 2)],
-        ["Node % of logical / DB", f"{round(node_logical_pct_db,2)} %"],
+        ["Node logical size (% of database)", f"{round(node_logical_pct_db,2)} %"],
 
         ["Edge logical size (MB)", round(edge_logical_mb, 2)],
-        ["Edge % of logical / DB", f"{round(edge_logical_pct_db,2)} %"],
+        ["Edge logical size (% of database)", f"{round(edge_logical_pct_db,2)} %"],
 
-        ["Compression ratio (Raw / DB)", round(compression_ratio, 2)],
+        ["Raw-to-graph storage ratio", round(raw_to_graph_ratio, 2)],
 
     ], columns=["Metric", "Value"])
 
