@@ -187,11 +187,13 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
                                           n_jobs_values: list[int], n_repeats: int,
                                           medium_time_steps_per_task: int,
                                           return_full_records: bool,
-                                          figure_dir: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                                          figure_dir: str | None = None,
+                                          figure_names: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Figure 5: times Stage 1's computation for every workload ({name: {"start", "end"}}),
     chunking method and number of workers, n_repeats times each (plus the one-worker baseline),
-    prints the tables, draws the figures (also saved in figure_dir, if given: plot_stage1_results)
-    and returns (actual_run_df, analysis_run_df, summary_df, best_df)."""
+    prints the tables, draws the figures (also saved in figure_dir, if given; only those named in
+    figure_names, if given: plot_stage1_results) and returns (actual_run_df, analysis_run_df,
+    summary_df, best_df)."""
     print("Computing analytic (spherical) cell areas...")
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
     const_area = weights_flat.reshape(nlat, nlon)   # same analytic areas the pipeline's Stage 1 uses
@@ -317,7 +319,7 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
     best_df = get_best_methods(summary_df)
     print(best_df.to_string(index=False))
 
-    plot_stage1_results(summary_df, methods, n_jobs_values, save_dir=figure_dir)
+    plot_stage1_results(summary_df, methods, n_jobs_values, save_dir=figure_dir, save_names=figure_names)
 
     return actual_run_df, analysis_run_df, summary_df, best_df
 
@@ -431,10 +433,11 @@ def build_stage1_summary_table(analysis_run_df: pd.DataFrame) -> pd.DataFrame:
     return summary_df
 
 
-def show_and_save(name: str, save_dir: str | None = None) -> None:
+def show_and_save(name: str, save_dir: str | None = None, save_names: list[str] | None = None) -> None:
     """Shows the current figure; with save_dir, first saves it there as <name>.png (300 dpi) and
-    <name>.pdf (the folder is created if needed)."""
-    if save_dir is not None:
+    <name>.pdf (the folder is created if needed). With save_names, only a figure whose name is
+    in it is saved."""
+    if save_dir is not None and (save_names is None or name in save_names):
         os.makedirs(save_dir, exist_ok=True)
         fig = plt.gcf()
         fig.savefig(os.path.join(save_dir, f"{name}.png"), dpi=300, bbox_inches="tight")
@@ -443,10 +446,11 @@ def show_and_save(name: str, save_dir: str | None = None) -> None:
 
 
 def plot_stage1_results(summary_df: pd.DataFrame, methods: list[str], n_jobs_values: list[int],
-                        save_dir: str | None = None) -> None:
+                        save_dir: str | None = None, save_names: list[str] | None = None) -> None:
     """Runtime, speedup (Figure 5), efficiency and throughput against the number of workers, one
     line per method; error bars are the standard error over repeats. With save_dir, each plot is
-    also saved there as stage1_<metric>_<workload>.png and .pdf (show_and_save)."""
+    also saved there as stage1_<metric>_<workload>.png and .pdf, or only those named in
+    save_names (show_and_save)."""
     metric_specs = [
         {
             "name": "runtime",
@@ -511,7 +515,7 @@ def plot_stage1_results(summary_df: pd.DataFrame, methods: list[str], n_jobs_val
             plt.xticks(n_jobs_values)
             plt.grid(True)
             plt.legend()
-            show_and_save(f"stage1_{spec['name']}_{workload}", save_dir)
+            show_and_save(f"stage1_{spec['name']}_{workload}", save_dir, save_names)
 
 
 # ==========================================================
@@ -631,10 +635,12 @@ def run_stage2_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
                                           workloads: dict[str, dict], methods: list[str],
                                           n_jobs_values: list[int], n_repeats: int,
                                           medium_pairs_per_task: int,
-                                          figure_dir: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                                          figure_dir: str | None = None,
+                                          figure_names: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Figure 6: as run_stage1_parallelization_experiment, for Stage 2 (time-step pairs instead of
     time steps; nodes are read from `database`, nothing is written; figures also saved in
-    figure_dir, if given). Returns (actual_run_df, analysis_run_df, summary_df, best_df)."""
+    figure_dir, if given; only those named in figure_names, if given). Returns (actual_run_df,
+    analysis_run_df, summary_df, best_df)."""
     print("\n============================================================")
     print("Stage 2 parallelization strategy experiment")
     print("============================================================")
@@ -759,7 +765,7 @@ def run_stage2_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
     print("============================================================")
     print(best_df.to_string(index=False))
 
-    plot_stage2_results(summary_df, methods, n_jobs_values, save_dir=figure_dir)
+    plot_stage2_results(summary_df, methods, n_jobs_values, save_dir=figure_dir, save_names=figure_names)
 
     return actual_run_df, analysis_run_df, summary_df, best_df
 
@@ -865,7 +871,7 @@ def build_stage2_summary_table(analysis_run_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def plot_stage2_results(summary_df: pd.DataFrame, methods: list[str], n_jobs_values: list[int],
-                        save_dir: str | None = None) -> None:
+                        save_dir: str | None = None, save_names: list[str] | None = None) -> None:
     """As plot_stage1_results, for Stage 2 (the speedup plot is Figure 6); saved as
     stage2_<metric>_<workload>."""
     metric_specs = [
@@ -931,7 +937,7 @@ def plot_stage2_results(summary_df: pd.DataFrame, methods: list[str], n_jobs_val
             plt.xticks(n_jobs_values)
             plt.grid(True)
             plt.legend()
-            show_and_save(f"stage2_{spec['name']}_{workload}", save_dir)
+            show_and_save(f"stage2_{spec['name']}_{workload}", save_dir, save_names)
 
 
 # ==========================================================
@@ -1150,10 +1156,12 @@ def run_stage3_parallelization_experiment(*, neo4j_uri: str, neo4j_user: str, ne
 
 def plot_mean_metric(summary: dict[str, dict], metric_key: str, ylabel: str, title: str, include_one: bool = False,
                      lower_zero: bool = False, *, strategies: list[str], strategy_labels: dict[str, str],
-                     n_jobs_values: list[int], save_dir: str | None = None, name: str | None = None) -> None:
+                     n_jobs_values: list[int], save_dir: str | None = None, name: str | None = None,
+                     save_names: list[str] | None = None) -> None:
     """One Stage 3B figure: the metric's mean +/- standard error against the number of workers, one
     line per strategy. metric_key: "rt" (runtime), "sp" (speedup), "ef" (efficiency) or "tp"
-    (throughput). With save_dir, also saved there as <name>.png and .pdf."""
+    (throughput). With save_dir, also saved there as <name>.png and .pdf (with save_names, only
+    if name is in it)."""
     fig, ax = plt.subplots(figsize=(6.4, 4.4))
 
     metric_values = []
@@ -1195,15 +1203,17 @@ def plot_mean_metric(summary: dict[str, dict], metric_key: str, ylabel: str, tit
     ax.grid(True, alpha=0.3)
     ax.legend(title="chunking")
     fig.tight_layout()
-    show_and_save(name or f"stage3_ages_{metric_key}", save_dir)
+    show_and_save(name or f"stage3_ages_{metric_key}", save_dir, save_names)
 
 
 def plot_stage3_results(summary: dict[str, dict], *, strategies: list[str], strategy_labels: dict[str, str],
-                        n_jobs_values: list[int], save_dir: str | None = None) -> None:
+                        n_jobs_values: list[int], save_dir: str | None = None,
+                        save_names: list[str] | None = None) -> None:
     """The four Stage 3B plots: mean runtime, speedup (Figure 7), efficiency, throughput. With
-    save_dir, each is also saved there as stage3_ages_<metric>.png and .pdf."""
+    save_dir, each is also saved there as stage3_ages_<metric>.png and .pdf, or only those
+    named in save_names."""
     plot_settings = dict(strategies=strategies, strategy_labels=strategy_labels, n_jobs_values=n_jobs_values,
-                         save_dir=save_dir)
+                         save_dir=save_dir, save_names=save_names)
 
     plot_mean_metric(
         summary,
@@ -1365,10 +1375,11 @@ def build_whole_stage_summary(runs_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values(["stage", "n_jobs"])
 
 
-def plot_whole_stage_results(summary_df: pd.DataFrame, n_jobs_values: list[int], save_dir: str | None = None) -> None:
+def plot_whole_stage_results(summary_df: pd.DataFrame, n_jobs_values: list[int], save_dir: str | None = None,
+                             save_names: list[str] | None = None) -> None:
     """Per stage: where the time goes (stacked bars), and speedup of the whole stage vs its parallel part.
     With save_dir, also saved there as whole_stage_<stage>_time and whole_stage_<stage>_speedup
-    (.png and .pdf)."""
+    (.png and .pdf), or only those named in save_names."""
     parts = [
         ("mean_parallel_part_sec", "parallel part (workers)"),
         ("mean_database_sec", "database (main process)"),
@@ -1394,7 +1405,7 @@ def plot_whole_stage_results(summary_df: pd.DataFrame, n_jobs_values: list[int],
         plt.title(f"{stage}: where the time goes (whole stage, database included)")
         plt.grid(True, axis="y", alpha=0.3)
         plt.legend()
-        show_and_save(f"whole_stage_{tag}_time", save_dir)
+        show_and_save(f"whole_stage_{tag}_time", save_dir, save_names)
 
         plt.figure(figsize=(7, 5))
         for key, label in (("speedup_total", "whole stage (database included)"),
@@ -1413,4 +1424,4 @@ def plot_whole_stage_results(summary_df: pd.DataFrame, n_jobs_values: list[int],
         plt.xticks(n_jobs_values)
         plt.grid(True)
         plt.legend()
-        show_and_save(f"whole_stage_{tag}_speedup", save_dir)
+        show_and_save(f"whole_stage_{tag}_speedup", save_dir, save_names)

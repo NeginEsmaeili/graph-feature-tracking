@@ -288,6 +288,29 @@ def test_experiment_3_plots_are_saved_as_png_and_pdf(tmp_path, monkeypatch):
     assert sorted(p.name for p in folder.iterdir()) == expected
     plt.close("all")
 
+
+def test_only_the_named_experiment_3_plots_are_saved(tmp_path, monkeypatch):
+    # The notebook names the paper's figures (save_names): only those are saved; every plot is still shown.
+    import matplotlib.pyplot as plt
+    from src import benchmark
+    plt.switch_backend("Agg")
+    shown = []
+    monkeypatch.setattr(plt, "show", lambda: shown.append(1))
+    folder = tmp_path / "figures"
+    runs = pd.DataFrame([stage1_run("sequential_baseline", 1, 1, 10.0), stage1_run("sequential_baseline", 1, 2, 30.0),
+                         stage1_run(COARSE_GRAINED, 2, 1, 5.0), stage1_run(COARSE_GRAINED, 2, 2, 10.0)])
+    benchmark.plot_stage1_results(build_stage1_summary_table(build_stage1_analysis_run_table(runs, [COARSE_GRAINED])),
+                                  [COARSE_GRAINED], [1, 2], save_dir=str(folder), save_names=["stage1_speedup_w"])
+    curve = (np.array([1.0, 2.0]), np.array([0.1, 0.1]))
+    benchmark.plot_stage3_results({"fine": {k: curve for k in ("rt", "sp", "ef", "tp")}}, strategies=["fine"],
+                                  strategy_labels={"fine": "fine-grained chunking"}, n_jobs_values=[1, 2],
+                                  save_dir=str(folder), save_names=["stage3_ages_speedup"])
+    assert sorted(p.name for p in folder.iterdir()) == ["stage1_speedup_w.pdf", "stage1_speedup_w.png",
+                                                        "stage3_ages_speedup.pdf", "stage3_ages_speedup.png"]
+    assert len(shown) == 8                                                   # 4 Stage 1 + 4 Stage 3 plots
+    plt.close("all")
+
+
 def test_best_method_is_the_fastest_for_each_number_of_workers():
     summary = pd.DataFrame([dict(workload="w", n_jobs=4, method=FINE_GRAINED, mean_runtime_sec=9.0),
                             dict(workload="w", n_jobs=4, method=COARSE_GRAINED, mean_runtime_sec=5.0),
