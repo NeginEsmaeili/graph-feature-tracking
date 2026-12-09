@@ -8,13 +8,23 @@ import pandas as pd
 import networkx as nx
 import matplotlib.pyplot as plt 
 import matplotlib.patches as mpatches
-from neo4j import GraphDatabase
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gft.graph.schema import MERGE_TYPES, TIME_FMT
+from gft.graph.store import Neo4jSpec, open_store
+
 if TYPE_CHECKING:
-    from neo4j.graph import Node
+    from gft.graph.store import GraphStore, StoreSpec
+
+# The node columns the figure reads
+_FIGURE_COLUMNS = ["node_id", "time", "lon", "lat", "lineage", "branch", "age_min"]
+
+
+def _value(v):
+    """v, or None for a missing value (None, NaN): as Neo4j returns a missing property."""
+    return None if v is None or (not isinstance(v, str) and pd.isna(v)) else v
 
 
 def set_figure_style() -> None:
@@ -58,33 +68,37 @@ def short_label(name: str, max_chars: int | None = MAX_LABEL_CHARS) -> str:
 
 
 class LineagePlotterEnhanced:
-    """Draws the lineage of one Root_ID from the graph in Neo4j (paper Figure 2); close() when done."""
+    """Draws the lineage of one Root_ID from the graph (paper Figure 2); close() when done.
 
-    def __init__(self, uri: str, user: str, password: str, database: str | None = None) -> None:
-        """Opens a connection to `database` (None: the server's default database)."""
-        self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        self.database = database
+    The graph is read from `store` (gft.graph: a ParquetSpec, a MemoryStore, a Neo4jSpec), or
+    else from the Neo4j server at uri, database `database` (None: the server's default database).
+    """
+
+    def __init__(self, uri: str | None = None, user: str | None = None, password: str | None = None,
+                 database: str | None = None, *, store: StoreSpec | GraphStore | None = None) -> None:
+        """Opens the graph store."""
+        if store is None:
+            store = Neo4jSpec(uri, user, password, database)
+        self._spec = store
+        self.store = open_store(store)
 
     def close(self) -> None:
-        """Closes the connection."""
-        self.driver.close()
+        """Closes the graph store (if this plotter opened it)."""
+        if self.store is not self._spec:
+            self.store.close()
 
-    def _node_key(self, node: Node) -> str | None:
-        """The node's app_id."""
-        return node.get("app_id")
-
-    def _node_props(self, node: Node) -> dict:
+    @staticmethod
+    def _node_props(row) -> dict:
         """The node properties the figure uses: Global_ID, Root_ID, app_id, centroid, Time ("YYYY-MM-DD HH:MM")
         and the storm's age as Stage 3 stored it (absolute_age_min)."""
-        time_str = pd.to_datetime(node["Time"]).strftime("%Y-%m-%d %H:%M")
         return {
-            "Global_ID": node.get("Global_ID"),
-            "Root_ID": node.get("Root_ID"),
-            "app_id": node.get("app_id"),
-            "centroid_x": node.get("centroid_x"),
-            "centroid_y": node.get("centroid_y"),
-            "Time": time_str,
-            "absolute_age_min": node.get("absolute_age_min"),
+            "Global_ID": _value(row["branch"]),
+            "Root_ID": _value(row["lineage"]),
+            "app_id": row["node_id"],
+            "centroid_x": _value(row["lon"]),
+            "centroid_y": _value(row["lat"]),
+            "Time": row["time"].strftime(TIME_FMT),
+            "absolute_age_min": _value(row["age_min"]),
         }
 
     def fetch_lineage_data(self, root_id: str | int) -> tuple[dict[str, dict], list[tuple[str, str, dict]]]:
@@ -92,67 +106,45 @@ class LineagePlotterEnhanced:
         lineages that merge into it (Merged / Split+Merged) with their parent storms. Returns
         (node_map: app_id -> properties, edge_list: (parent, child, {type, velocity,
         absolute_age_min of the child, iou, overlap}))."""
-        node_query = """
-        MATCH (n:ClusterRaw)
-        WHERE n.Root_ID = $rid
-        RETURN n
-        ORDER BY n.Time, n.Global_ID
-        """
+        rid = str(root_id)
+        nodes = self.store.read_nodes(lineage=rid, columns=_FIGURE_COLUMNS)
+        nodes = nodes.sort_values(["time", "branch"], na_position="last", kind="stable")
+        edges = self.store.read_edges(child_lineage=rid)
+        other = set(edges["parent"]) - set(nodes["node_id"])
+        others = self.store.read_nodes(ids=other, columns=_FIGURE_COLUMNS) if other else nodes.iloc[:0]
+        by_id = pd.concat([nodes, others]).drop_duplicates("node_id").set_index("node_id", drop=False)
 
-        edge_query = """
-        MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c:ClusterRaw)
-        WHERE c.Root_ID = $rid
-          AND (
-                p.Root_ID = $rid
-                OR r.type IN ["Merged", "Split+Merged"]
-              )
-        RETURN p, r, c
-        ORDER BY p.Time, c.Time, p.Global_ID, c.Global_ID
-        """
-
-        with self.driver.session(database=self.database) as session:
-            node_records = list(session.run(node_query, rid=str(root_id)))
-            edge_records = list(session.run(edge_query, rid=str(root_id)))
+        # edges inside the lineage, and the merges into it from other lineages
+        edges = edges[edges["parent"].isin(by_id.index) & edges["child"].isin(by_id.index)]
+        inside = by_id.loc[edges["parent"], "lineage"].to_numpy() == rid
+        edges = edges[inside | edges["type"].isin(MERGE_TYPES).to_numpy()]
+        order = pd.DataFrame({
+            "pt": by_id.loc[edges["parent"], "time"].to_numpy(), "ct": by_id.loc[edges["child"], "time"].to_numpy(),
+            "pb": by_id.loc[edges["parent"], "branch"].to_numpy(), "cb": by_id.loc[edges["child"], "branch"].to_numpy(),
+        }, index=edges.index)
+        edges = edges.loc[order.sort_values(["pt", "ct", "pb", "cb"], na_position="last", kind="stable").index]
 
         node_map = {}
         edge_list = []
 
-        for rec in node_records:
-            n = rec["n"]
-            key = self._node_key(n)
-            if key is not None:
-                node_map[key] = self._node_props(n)
+        for _, row in nodes.iterrows():
+            node_map[row["node_id"]] = self._node_props(row)
 
-        for rec in edge_records:
-            p = rec["p"]
-            c = rec["c"]
-            r = rec["r"]
+        for _, e in edges.iterrows():
+            k1, k2 = e["parent"], e["child"]
+            node_map.setdefault(k1, self._node_props(by_id.loc[k1]))
+            node_map.setdefault(k2, self._node_props(by_id.loc[k2]))
 
-            k1 = self._node_key(p)
-            k2 = self._node_key(c)
-
-            if k1 is None or k2 is None:
-                continue
-
-            node_map.setdefault(k1, self._node_props(p))
-            node_map.setdefault(k2, self._node_props(c))
-
+            child_age = _value(by_id.loc[k2, "age_min"])
             rel_props = {
-                "type": r.get("type"),
-                "velocity": None,
-                "absolute_age_min": None,
-                "iou": r.get("iou"),
-                "overlap": r.get("overlap"),
+                "type": _value(e["type"]),
+                "velocity": None if _value(e["speed_kph"]) is None else float(e["speed_kph"]),
+                # Age is stored on the node (not the edge): label each edge with the age of
+                # the node it points to.
+                "absolute_age_min": None if child_age is None else float(child_age),
+                "iou": _value(e["iou"]),
+                "overlap": _value(e["overlap"]),
             }
-
-            if r.get("velocity_kph") is not None:
-                rel_props["velocity"] = float(r.get("velocity_kph"))
-
-            # Age is stored on the node now (not the edge): label each edge with
-            # the age of the node it points to, same as before.
-            if c.get("absolute_age_min") is not None:
-                rel_props["absolute_age_min"] = float(c.get("absolute_age_min"))
-
             edge_list.append((k1, k2, rel_props))
 
         print(f"Fetched {len(node_map)} nodes and {len(edge_list)} edges for root {root_id}")
@@ -170,18 +162,15 @@ class LineagePlotterEnhanced:
         """Every storm of lineage root_id, in time order, with its saved Global_ID (shortened when
         longer than GLOBAL_ID_MAX_LENGTH) and its full name rebuilt from the graph
         (compute_global_ids). Columns: app_id, Time, Global_ID, full_name, full_length."""
-        query = """
-        MATCH (n:ClusterRaw) WHERE n.Root_ID = $rid
-        RETURN n.app_id AS app_id, n.Time AS Time, n.Global_ID AS Global_ID
-        ORDER BY n.Time, n.app_id
-        """
-        with self.driver.session(database=self.database) as session:
-            rows = session.run(query, rid=str(root_id)).data()
         columns = ["app_id", "Time", "Global_ID", "full_name", "full_length"]
-        if not rows:
+        rows = self.store.read_nodes(lineage=str(root_id), columns=["node_id", "time", "branch"])
+        if rows.empty:
             return pd.DataFrame(columns=columns)
-        names = self.compute_global_ids([r["app_id"] for r in rows])
-        df = pd.DataFrame(rows)
+        rows = rows.sort_values(["time", "node_id"], kind="stable")
+        df = pd.DataFrame({"app_id": rows["node_id"].to_numpy(),
+                           "Time": [t.strftime(TIME_FMT) for t in rows["time"]],
+                           "Global_ID": [_value(g) for g in rows["branch"]]})
+        names = self.compute_global_ids(df["app_id"].tolist())
         df["full_name"] = df["app_id"].map(names)
         df["full_length"] = df["full_name"].str.len()
         return df[columns]
@@ -194,41 +183,35 @@ class LineagePlotterEnhanced:
         starts labelled by their Root_ID, max_name_length=None). Gives the names Stage 3 would
         save without a length limit. For a family that splits and re-merges very often the
         full names can be extremely long."""
-        from src.neo4j_client import parse_time
-        from src.stage3 import assign_lineage
+        from gft.stage3 import assign_lineage
 
-        node_q = """
-        MATCH (c:ClusterRaw) WHERE c.app_id IN $ids
-        OPTIONAL MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c)
-        RETURN c.app_id AS c, c.Time AS time, c.Cluster_ID AS cluster_id, c.centroid_x AS cx,
-               c.centroid_y AS cy, c.Root_ID AS rid, p.app_id AS p, r.type AS type
-        """
-        children_q = """
-        MATCH (p:ClusterRaw)-[:EVOLVES_TO]->(c:ClusterRaw) WHERE p.app_id IN $ids
-        RETURN p.app_id AS p, c.app_id AS c, c.centroid_x AS cx, c.centroid_y AS cy
-        """
+        columns = ["node_id", "time", "label", "lon", "lat", "lineage"]
         time_, cx, cy, cluster_id, root = {}, {}, {}, {}, {}
         parents, children = defaultdict(list), defaultdict(list)
-        with self.driver.session(database=self.database) as session:
-            frontier = set(app_ids)
-            while frontier:                      # one query per step back in time
-                found = set()
-                for r in session.run(node_q, ids=sorted(frontier)).data():
-                    c = r["c"]
-                    if c not in time_:
-                        time_[c] = parse_time(r["time"])
-                        cx[c] = float(r["cx"]) if r["cx"] is not None else None
-                        cy[c] = float(r["cy"]) if r["cy"] is not None else None
-                        cluster_id[c] = int(r["cluster_id"]) if r["cluster_id"] is not None else 0
-                        root[c] = r["rid"]
-                    if r["p"] is not None:
-                        parents[c].append((r["p"], r["type"] or ""))
-                        found.add(r["p"])
-                frontier = found - set(time_)
-            for r in session.run(children_q, ids=sorted(time_)).data():
-                children[r["p"]].append(r["c"])
-                cx.setdefault(r["c"], float(r["cx"]) if r["cx"] is not None else None)
-                cy.setdefault(r["c"], float(r["cy"]) if r["cy"] is not None else None)
+        frontier = set(app_ids)
+        while frontier:                      # one read per step back in time
+            nodes = self.store.read_nodes(ids=frontier, columns=columns)
+            for row in nodes.itertuples(index=False):
+                time_[row.node_id] = row.time
+                cx[row.node_id] = _value(row.lon)
+                cy[row.node_id] = _value(row.lat)
+                cluster_id[row.node_id] = 0 if _value(row.label) is None else int(row.label)
+                root[row.node_id] = _value(row.lineage)
+            found = set()
+            for e in self.store.read_edges(children=frontier).itertuples(index=False):
+                if e.child in time_:
+                    parents[e.child].append((e.parent, e.type if isinstance(e.type, str) else ""))
+                    found.add(e.parent)
+            frontier = found - set(time_)
+        kids = self.store.read_edges(parents=set(time_))
+        new = set(kids["child"]) - set(time_)
+        centroids = self.store.read_nodes(ids=new, columns=["node_id", "lon", "lat"]) if new else None
+        for e in kids.itertuples(index=False):
+            children[e.parent].append(e.child)
+        if centroids is not None:
+            for row in centroids.itertuples(index=False):
+                cx.setdefault(row.node_id, _value(row.lon))
+                cy.setdefault(row.node_id, _value(row.lat))
 
         order = sorted(time_, key=lambda a: (time_[a], cluster_id[a], a))
         graph = {"time": time_, "cx": cx, "cy": cy, "cluster_id": cluster_id,

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from src.neo4j_client import Neo4jClient
+from gft.neo4j_client import Neo4jClient
 
 if TYPE_CHECKING:
     from neo4j import Session

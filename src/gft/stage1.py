@@ -35,11 +35,14 @@ import scipy.ndimage as ndi
 import xarray as xr
 from joblib import Parallel, delayed
 
-from src.area import build_cell_area_weights
-from src.neo4j_client import Neo4jClient
+from gft.area import build_cell_area_weights
+from gft.graph.schema import nodes_from_records
+from gft.graph.store import resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from gft.graph.store import GraphStore, StoreSpec
 
 logger = logging.getLogger(__name__)
 
@@ -372,18 +375,23 @@ def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_
 # RUN STAGE 1 (called from the notebook's Stage 1 cell)
 # ===============================
 
-def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
-                              neo4j_password: str, database: str, met_path: str, const_path: str,
-                              lwtup_threshold: float, grid_size: float, n_jobs: int,
-                              batch_size: int) -> dict[str, float]:
+def run_object_identification(start: datetime, end: datetime, *, met_path: str, const_path: str,
+                              lwtup_threshold: float, grid_size: float, n_jobs: int, batch_size: int,
+                              store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                              neo4j_user: str | None = None, neo4j_password: str | None = None,
+                              database: str | None = None) -> dict[str, float]:
     """
     Stage 1 end to end: find the storm objects at every time step from start
-    to end (treated as UTC) and save them to Neo4j as ClusterRaw nodes,
-    replacing the ones already there. Prints the total time and how it
-    splits between finding storms and the database work, and returns those
-    times (seconds) as a dict.
+    to end (treated as UTC) and save them as the graph's nodes, replacing the
+    ones already there. Prints the total time and how it splits between
+    finding storms and the database work, and returns those times (seconds)
+    as a dict. The graph is kept in `store` (gft.graph: a MemoryStore, a
+    ParquetSpec, a Neo4jSpec), or else in the Neo4j database the neo4j_*
+    settings and `database` name (ClusterRaw nodes), as the paper's pipeline does.
     """
-    # Area note: cell areas are computed from the latitude (src/area.py). The G5NR constants
+    store = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                          neo4j_password=neo4j_password, database=database)
+    # Area note: cell areas are computed from the latitude (src/gft/area.py). The G5NR constants
     # file's 'agrid_cell_area' is the native ~7 km cell area, not the 0.5-degree cell area.
     logger.debug("Computing the analytic (spherical) cell areas ...")
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
@@ -406,22 +414,21 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
     logger.info(f"Total clusters detected: {len(cluster_data)}")
     logger.info(f"Antimeridian-crossing clusters: {sum(1 for c in cluster_data if c['crosses_antimeridian'])}")
 
-    writer = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
+    with using_store(store) as writer:
+        t0 = time.time()
+        # Time index first, so writing is fast even on a brand-new database
+        writer.prepare(1)
 
-    t0 = time.time()
-    # Time index first, so writing is fast even on a brand-new database
-    writer.create_indexes("Time")
+        # Start clean: deletes every node in the graph, with its edges
+        # (all of them, not only this window's)
+        writer.clear_nodes()
+        t_db_setup = time.time() - t0
 
-    # Start clean: deletes every ClusterRaw node in the database, with its edges
-    # (all of them, not only this window's)
-    writer.clear_stage1_nodes()
-    t_db_setup = time.time() - t0
-
-    # write the storm nodes (timed on its own; Experiment 3 times the computing without it)
-    t0 = time.time()
-    writer.save_nodes(cluster_data, batch_size=batch_size)
-    t_db_write = time.time() - t0
-    writer.close()
+        # write the storm nodes (timed on its own; Experiment 3 times the computing without it)
+        t0 = time.time()
+        writer.write_nodes(nodes_from_records(cluster_data), batch_size=batch_size)
+        writer.flush()
+        t_db_write = time.time() - t0
 
     end_time = time.time()
     elapsed = end_time - start_time
@@ -435,7 +442,7 @@ def run_object_identification(start: datetime, end: datetime, *, neo4j_uri: str,
     logger.info(f"Stage 1 completed in {hours}h {minutes}m {seconds:.2f}s")
     logger.info(f"  {t_find:7.2f}s  finding storms (n_jobs={n_jobs}): reading the data file + computing")
     logger.info(f"  {t_db_setup:7.2f}s  database setup: index + clearing old nodes")
-    logger.info(f"  {t_db_write:7.2f}s  writing nodes to Neo4j")
+    logger.info(f"  {t_db_write:7.2f}s  writing nodes to the graph store")
     logger.info("======================================")
 
     return {"total": elapsed, "find_storms": t_find, "db_setup": t_db_setup, "db_write": t_db_write}

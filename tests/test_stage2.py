@@ -1,4 +1,4 @@
-"""Stage 2 -- temporal association and edge labels (src/stage2.py).
+"""Stage 2 -- temporal association and edge labels (src/gft/stage2.py).
 
 Storms at two consecutive times are given as sets of grid-cell indices with known
 cell areas, so IoU and directional overlap can be worked out by hand:
@@ -17,8 +17,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
-import src.stage2
-from src.stage2 import (build_label_map, chunk_list, compute_edges, compute_edges_for_pair_chunk,
+import gft.stage2
+from gft.stage2 import (build_label_map, chunk_list, compute_edges, compute_edges_for_pair_chunk,
                         compute_matrices, make_edge_record, process_pair_chunk_joblib, split_into)
 
 T0 = datetime(2005, 7, 18, 12, 0)
@@ -238,7 +238,8 @@ def test_edge_record_fields():
 
 
 class FakeReader:
-    """Stands in for Neo4jClient: the storms of each time step, and the times that were read."""
+    """Stands in for a graph store that reads one time step at a time: the storms of each time
+    step, and the times that were read."""
     def __init__(self, frames):
         self.frames, self.reads = frames, []
 
@@ -246,8 +247,18 @@ class FakeReader:
         self.reads.append(t)
         return self.frames.get(t, [])
 
+    def open(self):          # a spec that opens as itself
+        return self
+
     def close(self):
         pass
+
+
+class FakeBatchReader(FakeReader):
+    """Stands in for a graph store that reads several time steps at once (nodes_at)."""
+    def nodes_at(self, times):
+        self.reads.append(tuple(times))
+        return {t: self.frames.get(t, []) for t in times}
 
 
 FRAMES = {"t0": [storm("a", range(0, 10), T0)], "t1": [storm("b", range(1, 11), T1)],
@@ -263,10 +274,25 @@ def test_pair_chunk_reads_each_time_step_once_and_joins_the_pairs():
     assert out == expected and [(e["p_appid"], e["c_appid"]) for e in out] == [("a", "b"), ("b", "c")]
 
 
-def test_worker_task_returns_its_edges_and_time_split(monkeypatch):
-    monkeypatch.setattr(src.stage2, "Neo4jClient", lambda *args: FakeReader(FRAMES))
-    res = process_pair_chunk_joblib([("t0", "t1")], np.ones(20), neo4j_uri="x", neo4j_user="x",
-                                    neo4j_password="x", database="x", **RULES)
+def test_pair_chunk_reads_time_steps_in_batches():
+    w = np.ones(20)
+    pairs = [("t0", "t1"), ("t1", "t2")]
+    expected = compute_edges_for_pair_chunk(pairs, FakeReader(FRAMES), w, **RULES)
+    reader = FakeBatchReader(FRAMES)
+    assert compute_edges_for_pair_chunk(pairs, reader, w, **RULES) == expected
+    assert reader.reads == [("t0", "t1", "t2")]                  # one read for the whole chunk
+    reader = FakeBatchReader(FRAMES)
+    assert compute_edges_for_pair_chunk(pairs, reader, w, read_batch=2, **RULES) == expected
+    assert reader.reads == [("t0", "t1"), ("t2",)]
+
+
+def test_worker_task_needs_a_store_or_the_neo4j_settings():
+    with pytest.raises(ValueError, match="missing"):
+        process_pair_chunk_joblib([("t0", "t1")], np.ones(20), neo4j_uri="x", **RULES)
+
+
+def test_worker_task_returns_its_edges_and_time_split():
+    res = process_pair_chunk_joblib([("t0", "t1")], np.ones(20), store=FakeReader(FRAMES), **RULES)
     assert (res["chunk_start"], res["chunk_end"], res["n_pairs"]) == ("t0", "t1", 1)
     assert [(e["p_appid"], e["c_appid"]) for e in res["edges"]] == [("a", "b")]
     assert res["read_seconds"] >= 0 and res["compute_seconds"] >= 0

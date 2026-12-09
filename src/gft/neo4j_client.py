@@ -1,13 +1,12 @@
-"""Neo4j access for all three GFT stages, Experiment 1 and the sampling OSSE.
+"""Neo4j access: the queries of the Neo4j graph store (gft.graph.store.Neo4jStore) and of
+Experiments 1 and 2.
 
-One connection class (Neo4jClient) shared by Stage 1, 2 and 3, Experiment 1
-and the OSSE. Connecting, closing and index creation are common to every stage;
-the other methods are the queries each part needs. Every Cypher query is
-unchanged from the code this replaces (ClusterNeo4jWriter in Stage 1, Neo4j in
-Stage 2, the separate database functions in Stage 3, the Experiment 1 notebook
-cells, and Neo4jReader in the OSSE notebook), except read_lineage_sizes (new)
-and read_graph_counts (the notebook's one query with CALL subqueries, which
-Neo4j 5 reports as deprecated, split into two plain queries; same results).
+One connection class (Neo4jClient). The pipeline's queries (save_nodes, fetch / fetch_many,
+write_edges, read_graph, write_lineage, the clears) are those of the paper's pipeline, run
+through Neo4jStore so the stages also work on the in-memory and Parquet stores; every write runs
+in a managed transaction (retried on transient errors). The other methods are the
+Neo4j-specific counts Experiment 1 reads. read_graph_counts splits the notebook's one query with
+CALL subqueries (deprecated in Neo4j 5) into two plain queries (same results).
 """
 from __future__ import annotations
 
@@ -16,7 +15,6 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
-from neo4j import GraphDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +29,22 @@ INDEX_NAMES = {
 }
 
 
+def graph_database():
+    """The neo4j driver's GraphDatabase, imported when first needed so that the rest of GFT
+    (the in-memory and Parquet graph stores) works without the driver installed."""
+    try:
+        from neo4j import GraphDatabase  # pylint: disable=import-outside-toplevel
+    except ImportError as err:
+        raise ImportError("Neo4j access needs the neo4j driver: pip install -e \".[neo4j]\"") from err
+    return GraphDatabase
+
+
+def _run_write(tx, query: str, **params) -> None:
+    """Runs one write query in a managed transaction (session.execute_write retries it on
+    transient errors) and waits for it to finish."""
+    tx.run(query, **params).consume()
+
+
 def parse_time(t: str | pd.Series) -> pd.Timestamp | pd.Series:
     """Times stored as text (TIME_FMT) to UTC pandas times; unreadable values become NaT (a
     single missing time, None, gives None)."""
@@ -42,7 +56,7 @@ class Neo4jClient:
 
     def __init__(self, uri: str, user: str, password: str, database: str) -> None:
         """Opens a driver for the Neo4j server at uri; every query runs on `database`."""
-        self.driver = GraphDatabase.driver(uri, auth=(user, password))
+        self.driver = graph_database().driver(uri, auth=(user, password))
         self.database = database
 
     def close(self) -> None:
@@ -91,10 +105,9 @@ class Neo4jClient:
         """
 
         with self.driver.session(database=self.database) as session:
-            # write in batches
+            # write in batches, each in its own transaction
             for i in range(0, len(nodes), batch_size):
-                batch = nodes[i:i+batch_size]
-                session.run(query, rows=batch)
+                session.execute_write(_run_write, query, rows=nodes[i:i + batch_size])
 
     def clear_stage1_nodes(self) -> None:
         """Deletes every ClusterRaw node, with its edges."""
@@ -129,6 +142,26 @@ class Neo4jClient:
         logger.info("✓ Cleared existing EVOLVES_TO relationships.")
         logger.info("✓ Removed stale Global_ID and Root_ID node properties.")
 
+    def fetch_many(self, time_strs: list[str]) -> dict[str, list[dict]]:
+        """The storms of several time steps in one query: {time_str: fetch(time_str)}, an empty
+        list for a time without storms."""
+        q = """
+        MATCH (c:ClusterRaw) WHERE c.Time IN $ts
+        RETURN c.Cluster_ID AS id,
+               c.app_id AS app_id,
+               c.Time AS time,
+               c.centroid_x AS cx,
+               c.centroid_y AS cy,
+               c.cells AS cells
+        ORDER BY c.Time, c.Cluster_ID
+        """
+        with self.driver.session(database=self.database) as s:
+            rows = s.run(q, ts=list(time_strs)).data()
+        by_time = defaultdict(list)
+        for r in rows:
+            by_time[r["time"]].append(r)
+        return {t: self._stage2_nodes(t, by_time.get(t, [])) for t in time_strs}
+
     def fetch(self, time_str: str) -> list[dict]:
         """The storms at one time step (Stage 2 input), ordered by Cluster_ID: dicts with id
         (Cluster_ID), app_id, time (UTC), cx / cy (centroid, degrees) and cells (flat grid
@@ -146,7 +179,11 @@ class Neo4jClient:
 
         with self.driver.session(database=self.database) as s:
             rows = s.run(q, t=time_str).data()
+        return self._stage2_nodes(time_str, rows)
 
+    @staticmethod
+    def _stage2_nodes(time_str: str, rows: list[dict]) -> list[dict]:
+        """Query rows (id, app_id, cx, cy, cells) of one time step as the dicts fetch returns."""
         if not rows:
             return []
 
@@ -196,7 +233,7 @@ class Neo4jClient:
         """
 
         with self.driver.session(database=self.database) as s:
-            s.run(q, E=edges)
+            s.execute_write(_run_write, q, E=edges)
 
     # ============================================================
     # STAGE 3 — lineage assignment  (2 reads + batched writes — no per-node queries)
@@ -214,31 +251,17 @@ class Neo4jClient:
         MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c:ClusterRaw)
         RETURN p.app_id AS p, c.app_id AS c, r.type AS type
         """
+        from gft.graph.convert import graph_dict  # pylint: disable=import-outside-toplevel
+
         with self.driver.session(database=self.database) as s:
             node_rows = s.run(node_q).data()
             edge_rows = s.run(edge_q).data()
 
-        time_, cx, cy, cluster_id = {}, {}, {}, {}
-        for r in node_rows:
-            aid = r["app_id"]
-            time_[aid] = parse_time(r["time"])
-            cx[aid] = float(r["cx"]) if r["cx"] is not None else None
-            cy[aid] = float(r["cy"]) if r["cy"] is not None else None
-            cluster_id[aid] = int(r["cluster_id"]) if r["cluster_id"] is not None else 0
-
-        parents  = defaultdict(list)   # child  -> [(parent_app_id, edge_type), ...]
-        children = defaultdict(list)   # parent -> [child_app_id, ...]
-        for r in edge_rows:
-            p, c, t = r["p"], r["c"], (r["type"] or "")
-            parents[c].append((p, t))
-            children[p].append(c)
-
-        # time order => every parent (earlier time) is assigned before its child
-        order = sorted(time_.keys(), key=lambda a: (time_[a], cluster_id[a], a))
-
-        return {"time": time_, "cx": cx, "cy": cy, "cluster_id": cluster_id,
-                "parents": parents, "children": children, "order": order,
-                "n_nodes": len(time_), "n_edges": len(edge_rows)}
+        nodes = pd.DataFrame(node_rows, columns=["app_id", "time", "cluster_id", "cx", "cy"]).rename(
+            columns={"app_id": "node_id", "cluster_id": "label", "cx": "lon", "cy": "lat"})
+        nodes["time"] = parse_time(nodes["time"])       # one vectorized parse, not one per node
+        edges = pd.DataFrame(edge_rows, columns=["p", "c", "type"]).rename(columns={"p": "parent", "c": "child"})
+        return graph_dict(nodes, edges)
 
     def clear_stage3(self) -> None:
         """Removes the Stage 3 properties (Global_ID, Root_ID and both ages) from every node; edges are kept."""
@@ -246,34 +269,29 @@ class Neo4jClient:
             s.run("MATCH (n:ClusterRaw) REMOVE n.Global_ID, n.Root_ID, "
                   "n.absolute_age_min, n.relative_age")
 
-    def write_labels(self, gid: dict[str, str], rid: dict[str, str], *, batch_size: int) -> None:
-        """Writes Global_ID and Root_ID onto the nodes (dicts by app_id), batch_size per query."""
-        rows = [{"nid": a, "gid": gid[a], "rid": rid[a]} for a in gid]
-        q = """
-        UNWIND $rows AS r
-        MATCH (n:ClusterRaw {app_id:r.nid})
-        SET n.Global_ID = r.gid, n.Root_ID = r.rid
-        """
-        with self.driver.session(database=self.database) as s:
-            for i in range(0, len(rows), batch_size):
-                s.run(q, rows=rows[i:i + batch_size])
+    def write_lineage(self, table: pd.DataFrame, *, batch_size: int) -> None:
+        """Writes the lineage columns given in table (lineage -> Root_ID, branch -> Global_ID,
+        age_min -> absolute_age_min, relative_age) onto the nodes matched by node_id (app_id),
+        all in one pass, batch_size nodes per query."""
+        from gft.graph.schema import LINEAGE_COLUMNS, NODE_PROPERTIES  # pylint: disable=import-outside-toplevel
 
-    def write_ages(self, age_results: list[tuple[str, float, float]], *, batch_size: int) -> None:
-        """Writes absolute_age_min and relative_age onto the nodes, from (app_id, absolute age,
-        relative age) tuples (stage3.compute_ages_for_chunk), batch_size per query."""
-        # Age describes an object instance's own place in its lineage, not a
-        # transition between two instances, so it is written directly onto the
-        # ClusterRaw node -- not the incoming EVOLVES_TO edge. This way every node,
-        # including the first node of a lineage (no incoming edge), gets an age (0).
-        rows = [{"nid": a, "abs_age": ab, "rel_age": rl} for (a, ab, rl) in age_results]
-        q = """
+        columns = [c for c in LINEAGE_COLUMNS if c in table.columns]
+        if not columns or table.empty:
+            return
+        sets = ", ".join(f"n.{NODE_PROPERTIES[c]} = r.{c}" for c in columns)
+        q = f"""
         UNWIND $rows AS r
-        MATCH (n:ClusterRaw {app_id:r.nid})
-        SET n.absolute_age_min = r.abs_age, n.relative_age = r.rel_age
+        MATCH (n:ClusterRaw {{app_id:r.node_id}})
+        SET {sets}
         """
+        rows = [
+            {"node_id": str(row[0]), **{c: (None if pd.isna(v) else (float(v) if c in ("age_min", "relative_age") else str(v)))
+                                        for c, v in zip(columns, row[1:])}}
+            for row in table[["node_id", *columns]].itertuples(index=False, name=None)
+        ]
         with self.driver.session(database=self.database) as s:
             for i in range(0, len(rows), batch_size):
-                s.run(q, rows=rows[i:i + batch_size])
+                s.execute_write(_run_write, q, rows=rows[i:i + batch_size])
 
     def stage3_summary(self) -> tuple[int, list[dict], int]:
         """Counts for the end-of-Stage-3 check: (nodes with Root_ID, edge-type counts, nodes with an age)."""
@@ -320,73 +338,3 @@ class Neo4jClient:
             edges = s.run("MATCH ()-[r:EVOLVES_TO]->() RETURN properties(r) AS props").data()
         return [row["props"] for row in nodes], [row["props"] for row in edges]
 
-    # ============================================================
-    # OSSE — storm export for the sampling OSSE (read only)
-    # ============================================================
-    def read_region_nodes(self, *, start_time: str, end_time: str, lon_min: float, lon_max: float,
-                          lat_min: float, lat_max: float) -> pd.DataFrame:
-        """ClusterRaw nodes with centroid inside the box and Time from start_time to end_time
-        (inclusive), with their lineage IDs and ages, ordered by Time then Cluster_ID."""
-        # Age is read directly from the ClusterRaw node: it is a lineage-derived property of
-        # the object instance itself, not of the incoming EVOLVES_TO edge.
-        query = """
-        MATCH (n:ClusterRaw)
-        WHERE n.Time >= $start_time
-          AND n.Time <= $end_time
-          AND n.centroid_x >= $lon_min
-          AND n.centroid_x <= $lon_max
-          AND n.centroid_y >= $lat_min
-          AND n.centroid_y <= $lat_max
-        RETURN n.app_id AS app_id,
-               n.Time AS time,
-               n.Cluster_ID AS cluster_id,
-               n.centroid_x AS lon,
-               n.centroid_y AS lat,
-               n.Root_ID AS Root_ID,
-               n.Global_ID AS Global_ID,
-               n.number_of_cells AS number_of_cells,
-               n.area AS area,
-               n.Average_Precipitation AS Average_Precipitation,
-               n.Max_Precipitation AS Max_Precipitation,
-               n.Total_Weighted_Precipitation AS Total_Weighted_Precipitation,
-               coalesce(n.relative_age, 0.0) AS relative_age,
-               coalesce(n.absolute_age_min, 0.0) AS absolute_age_min
-        ORDER BY n.Time, n.Cluster_ID
-        """
-
-        params = {
-            "start_time": start_time,
-            "end_time": end_time,
-            "lon_min": lon_min,
-            "lon_max": lon_max,
-            "lat_min": lat_min,
-            "lat_max": lat_max,
-        }
-
-        with self.driver.session(database=self.database) as session:
-            rows = session.run(query, **params).data()
-
-        return pd.DataFrame(rows)
-
-    def count_region_edges(self, *, start_time: str, end_time: str, lon_min: float, lon_max: float,
-                           lat_min: float, lat_max: float) -> int:
-        """Number of EVOLVES_TO edges whose parent AND child are both region nodes
-        (same box and time window as read_region_nodes)."""
-        inside = (
-            "{v}.Time >= $start_time AND {v}.Time <= $end_time "
-            "AND {v}.centroid_x >= $lon_min AND {v}.centroid_x <= $lon_max "
-            "AND {v}.centroid_y >= $lat_min AND {v}.centroid_y <= $lat_max"
-        )
-        query = f"""
-        MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c:ClusterRaw)
-        WHERE {inside.format(v="p")}
-          AND {inside.format(v="c")}
-        RETURN count(r) AS n
-        """
-
-        with self.driver.session(database=self.database) as session:
-            return session.run(
-                query,
-                start_time=start_time, end_time=end_time,
-                lon_min=lon_min, lon_max=lon_max, lat_min=lat_min, lat_max=lat_max,
-            ).single()["n"]

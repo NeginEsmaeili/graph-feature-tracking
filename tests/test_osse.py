@@ -1,4 +1,4 @@
-"""Sampling OSSE -- counting and summaries (src/osse.py).
+"""Sampling OSSE -- counting and summaries (src/gft/osse.py).
 
 Known answers from the OSSE rules: a storm object is observed when its centroid lies
 in a swath drawn for its own graph-node hour; a lineage is observed when at least one
@@ -17,7 +17,7 @@ import geopandas as gpd                                   # noqa: E402
 from shapely.geometry import box                          # noqa: E402
 from tatc import utils                                    # noqa: E402
 
-from src.osse import (                                    # noqa: E402
+from gft.osse import (                                    # noqa: E402
     FIG3_PNG, FIG4_PDF, FIG4_PNG, plot_node_observability_by_ltan, plot_temporal_lineage_age_density_shifted_linear,
     TRUTH_NODES_CSV, add_lineage_lifetime_to_observed_lineages, build_sample_times_for_node_interval,
     compute_stats_by_ltan, compute_truth_lineage_table, create_single_sso_satellite, hour_of_day_decimal,
@@ -214,7 +214,7 @@ def test_satellite_carries_the_requested_swath():
 def test_tatc_gets_the_region_as_mask_and_only_swaths_over_it_are_kept(monkeypatch):
     # TAT-C (here a stand-in) is asked for the swaths with the region as mask, so it can skip the
     # times when the satellite cannot see it; a swath that does not reach the region is dropped.
-    import src.osse as osse
+    import gft.osse as osse
     calls = []
 
     def fake_ground_track(satellite, times, mask=None):

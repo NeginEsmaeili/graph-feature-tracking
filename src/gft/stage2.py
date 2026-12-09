@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 from joblib import Parallel, delayed
 
-from src.area import build_cell_area_weights
-from src.geo_utils import compute_velocity_kph
-from src.neo4j_client import Neo4jClient, TIME_FMT
+from gft.area import build_cell_area_weights
+from gft.geo_utils import compute_velocity_kph
+from gft.graph.schema import TIME_FMT, edges_from_records
+from gft.graph.store import open_store, resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
+
+    from gft.graph.store import GraphStore, StoreSpec
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +32,7 @@ def build_label_map(nodes: list[dict], n_total: int) -> np.ndarray:
 
     for local_label, node in enumerate(nodes, start=1):
         cells = node["cells"]
-        if cells:
+        if cells is not None and len(cells):   # a list (Neo4j) or an array (Parquet)
             label_map[np.asarray(cells, dtype=np.int32)] = local_label
 
     return label_map
@@ -59,14 +62,12 @@ def compute_matrices(
     p_area = np.bincount(pmap, weights=weights_flat, minlength=n0 + 1)[1:]
     c_area = np.bincount(cmap, weights=weights_flat, minlength=n1 + 1)[1:]
 
-    inter = np.zeros((n0, n1), dtype=np.float64)
-
+    # Area of each (parent, child) intersection: the cells in both, summed by pair (in cell
+    # order, as np.add.at would: the same sums to the last bit, much faster).
     mask = (pmap > 0) & (cmap > 0)
-
-    if np.any(mask):
-        pi = pmap[mask] - 1
-        cj = cmap[mask] - 1
-        np.add.at(inter, (pi, cj), weights_flat[mask])
+    pi = pmap[mask].astype(np.int64) - 1
+    cj = cmap[mask].astype(np.int64) - 1
+    inter = np.bincount(pi * n1 + cj, weights=weights_flat[mask], minlength=n0 * n1).reshape(n0, n1)
 
     union = p_area[:, None] + c_area[None, :] - inter
 
@@ -281,10 +282,10 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
     # ------------------------------------------------------
     # Phase 4: Split -> Split+Merged adjustment
     # A split-child that ALSO receives overlap from another parent is really
-    # a split+merge event -- relabel it and add the other contributing parent.
-    # If a split child also receives overlap from other parents,
-    # relabel the split edge as Split+Merged and keep other parents
-    # as Merged contributors.
+    # a split+merge event: relabel its Split edge as Split+Merged. The other
+    # parents already have their edges: their overlap into this child clears
+    # the threshold, and so does the splitting parent's, so Phase 3 found
+    # two or more parents and gave each a Merged edge (or kept its Split edge).
     # ------------------------------------------------------
     p_appid_to_i = {nodes0[i]["app_id"]: i for i in range(n0)}
     c_appid_to_j = {nodes1[j]["app_id"]: j for j in range(n1)}
@@ -306,35 +307,6 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
 
         if extra_parent_indices:
             edges_map[(p_appid, c_appid)]["type"] = "Split+Merged"
-
-            for ii in extra_parent_indices:
-                other_p_node = nodes0[ii]
-                c_node = nodes1[j]
-                other_key = (other_p_node["app_id"], c_node["app_id"])
-
-                if other_key not in edges_map:
-                    da = abs(c_area[j] - p_area[ii]) / p_area[ii] if p_area[ii] > 0 else 0.0
-
-                    v = compute_velocity_kph(
-                        p_time,
-                        c_time,
-                        p_cy[ii],
-                        p_cx[ii],
-                        c_cy[j],
-                        c_cx[j]
-                    )
-
-                    edges_map[other_key] = make_edge_record(
-                        p_node=other_p_node,
-                        c_node=c_node,
-                        t0_str=t0_str,
-                        t1_str=t1_str,
-                        edge_type="Merged",
-                        iou_value=iou[ii, j],
-                        overlap_value=ov[ii, j],
-                        delta_area=da,
-                        velocity=v
-                    )
 
     return list(edges_map.values())
 
@@ -361,29 +333,44 @@ def split_into(seq: list, n_parts: int) -> list[list]:
     return pieces
 
 
-def compute_edges_for_pair_chunk(pair_chunk: list[tuple[str, str]], neo: Neo4jClient, weights_flat: np.ndarray, *,
-                                 iou_thresh: float, overlap_thresh: float, size_thresh: float) -> list[dict]:
+# Time steps read together by one query (or one Parquet read) in Stage 2's workers
+READ_BATCH = 48
+
+
+def _read_many(reader):
+    """The reader's batched read (time strings -> {time: nodes}), or None if it has only fetch."""
+    return getattr(reader, "nodes_at", None) or getattr(reader, "fetch_many", None)
+
+
+def compute_edges_for_pair_chunk(pair_chunk: list[tuple[str, str]], reader, weights_flat: np.ndarray, *,
+                                 iou_thresh: float, overlap_thresh: float, size_thresh: float,
+                                 read_batch: int = READ_BATCH) -> list[dict]:
     """
     pair_chunk: list of consecutive (t0_str, t1_str) pairs.
 
-    Reuses nodes1 from previous pair as nodes0 for the next pair
-    inside the same chunk.
-
-    Reads each time step's storms with neo.fetch and returns the edges of all
-    pairs (compute_edges).
+    Reads the storms of the chunk's time steps from `reader` (a graph store, a Neo4jClient, or
+    any object with fetch(time_str)), read_batch time steps per read when it can read several
+    at once (nodes_at / fetch_many), and returns the edges of all pairs (compute_edges). Each
+    time step is read once: the children of one pair are the parents of the next.
     """
     all_edges = []
+    read_many = _read_many(reader)
+    times = list(dict.fromkeys(t for pair in pair_chunk for t in pair))   # in order, once each
+    position = {t: k for k, t in enumerate(times)}
+    cache: dict[str, list[dict]] = {}
 
-    prev_t1 = None
-    prev_nodes1 = None
+    def nodes(t: str) -> list[dict]:
+        if t not in cache:
+            if read_many is None:
+                cache[t] = reader.fetch(t)
+            else:
+                k = position[t]
+                cache.update(read_many(times[k:k + max(1, read_batch)]))
+        return cache[t]
 
     for t0_str, t1_str in pair_chunk:
-        if prev_t1 == t0_str and prev_nodes1 is not None:
-            nodes0 = prev_nodes1
-        else:
-            nodes0 = neo.fetch(t0_str)
-
-        nodes1 = neo.fetch(t1_str)
+        nodes0 = nodes(t0_str)
+        nodes1 = nodes(t1_str)
 
         if nodes0 and nodes1:
             edges = compute_edges(
@@ -392,46 +379,61 @@ def compute_edges_for_pair_chunk(pair_chunk: list[tuple[str, str]], neo: Neo4jCl
             )
             all_edges.extend(edges)
 
-        prev_t1 = t1_str
-        prev_nodes1 = nodes1
+        cache.pop(t0_str, None)   # done with the parents; keep memory to a batch of time steps
 
     return all_edges
+
+
+class _TimedReader:
+    """Wraps a reader and adds up the seconds spent reading (for Stage 2's time split)."""
+
+    def __init__(self, reader) -> None:
+        self.reader = reader
+        self.seconds = 0.0
+        if _read_many(reader) is None:
+            self.nodes_at = None   # only fetch: read one time step at a time
+
+    def _timed(self, method, *args):
+        t0 = time.perf_counter()
+        try:
+            return method(*args)
+        finally:
+            self.seconds += time.perf_counter() - t0
+
+    def fetch(self, time_str: str) -> list[dict]:
+        return self._timed(self.reader.fetch, time_str)
+
+    def nodes_at(self, times: list[str]) -> dict[str, list[dict]]:  # pylint: disable=method-hidden
+        return self._timed(_read_many(self.reader), times)
 
 
 # -----------------------
 # RUN STAGE 2 (called from the notebook's Stage 2 cell)
 # -----------------------
 def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: np.ndarray, *,
-                              neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
-                              iou_thresh: float, overlap_thresh: float, size_thresh: float) -> dict:
+                              iou_thresh: float, overlap_thresh: float, size_thresh: float,
+                              store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                              neo4j_user: str | None = None, neo4j_password: str | None = None,
+                              database: str | None = None) -> dict:
     """
     Worker-safe function for joblib: the edges of a list of consecutive time-step pairs (one
     worker task, or all pairs when Stage 2 runs on one worker).
-    Opens Neo4j once, processes all pairs in order, then closes.
-    Also reports how long it spent reading nodes from Neo4j vs computing.
+    Opens the graph store (`store`, or the Neo4j database of the neo4j_* settings) once,
+    processes all pairs in order, then closes it.
+    Also reports how long it spent reading nodes vs computing.
 
     Returns a dict: chunk_start, chunk_end (times as text), n_pairs, edges (edge
     records), read_seconds, compute_seconds.
     """
-    neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
-
-    # Time the Neo4j reads separately from the computing (for the Stage 2 time split).
-    read_seconds = 0.0
-    untimed_fetch = neo.fetch
-
-    def timed_fetch(time_str):
-        nonlocal read_seconds
-        t0 = time.perf_counter()
-        nodes = untimed_fetch(time_str)
-        read_seconds += time.perf_counter() - t0
-        return nodes
-
-    neo.fetch = timed_fetch
+    spec = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                         neo4j_password=neo4j_password, database=database)
+    reader = open_store(spec)
+    timed = _TimedReader(reader)
 
     try:
         t0 = time.perf_counter()
         edges = compute_edges_for_pair_chunk(
-            pair_chunk, neo, weights_flat,
+            pair_chunk, timed, weights_flat,
             iou_thresh=iou_thresh, overlap_thresh=overlap_thresh, size_thresh=size_thresh,
         )
         chunk_seconds = time.perf_counter() - t0
@@ -441,32 +443,38 @@ def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: n
             "chunk_end": pair_chunk[-1][1],
             "n_pairs": len(pair_chunk),
             "edges": edges,
-            "read_seconds": read_seconds,
-            "compute_seconds": chunk_seconds - read_seconds,
+            "read_seconds": timed.seconds,
+            "compute_seconds": chunk_seconds - timed.seconds,
         }
 
     finally:
-        neo.close()
+        if reader is not spec:
+            reader.close()
 
 
-def run_event_association(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
-                          neo4j_password: str, database: str, const_path: str, grid_size: float,
+def run_event_association(start: datetime, end: datetime, *, const_path: str, grid_size: float,
                           step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
-                          n_jobs: int, pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
+                          n_jobs: int, pairs_per_task: int | None, edge_batch_size: int,
+                          store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                          neo4j_user: str | None = None, neo4j_password: str | None = None,
+                          database: str | None = None) -> dict[str, float]:
     """
     Stage 2 end to end: link every pair of consecutive time steps from start
-    to end with EVOLVES_TO edges labeled by transition type, replacing the
-    edges already there. Prints the total time and how it splits between
-    finding edges and the database work, and returns those times (seconds)
-    as a dict. With n_jobs > 1 the pairs are split into worker tasks of
-    pairs_per_task pairs, or (None) into one task per worker (coarse); with
-    one worker they are processed in order without tasks.
+    to end with edges (EVOLVES_TO in Neo4j) labeled by transition type,
+    replacing the edges already there. Prints the total time and how it
+    splits between finding edges and the database work, and returns those
+    times (seconds) as a dict. With n_jobs > 1 the pairs are split into worker
+    tasks of pairs_per_task pairs, or (None) into one task per worker
+    (coarse); with one worker they are processed in order without tasks.
+    The graph is in `store` (gft.graph), or else in the Neo4j database the
+    neo4j_* settings and `database` name.
     """
     start_time = time.time()
+    store = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                          neo4j_password=neo4j_password, database=database)
 
     timings = _associate_and_write_edges(
-        start, end,
-        neo4j_uri=neo4j_uri, neo4j_user=neo4j_user, neo4j_password=neo4j_password, database=database,
+        start, end, store=store,
         const_path=const_path, grid_size=grid_size, step=step,
         iou_thresh=iou_thresh, overlap_thresh=overlap_thresh, size_thresh=size_thresh,
         n_jobs=n_jobs, pairs_per_task=pairs_per_task, edge_batch_size=edge_batch_size,
@@ -483,24 +491,26 @@ def run_event_association(start: datetime, end: datetime, *, neo4j_uri: str, neo
     logger.info(f"Stage 2 completed in {minutes}m {seconds:.1f}s")
     logger.info(f"  {timings['db_setup']:7.2f}s  database setup: indexes + clearing old edges")
     logger.info(f"  {timings['find_edges']:7.2f}s  finding edges (n_jobs={n_jobs}): inside the workers "
-          f"{read_pct:.0f}% reading nodes from Neo4j, {100 - read_pct:.0f}% computing")
-    logger.info(f"  {timings['db_write']:7.2f}s  writing edges to Neo4j")
+          f"{read_pct:.0f}% reading nodes, {100 - read_pct:.0f}% computing")
+    logger.info(f"  {timings['db_write']:7.2f}s  writing edges")
     logger.info("======================================")
 
     return {"total": elapsed, **timings}
 
 
-def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user: str,
-                               neo4j_password: str, database: str, const_path: str, grid_size: float,
-                               step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
-                               n_jobs: int, pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
-    """The Stage 2 work behind run_event_association (same arguments): creates the Time and app_id
+def _associate_and_write_edges(start: datetime, end: datetime, *, store: StoreSpec | GraphStore,
+                               const_path: str, grid_size: float, step: timedelta, iou_thresh: float,
+                               overlap_thresh: float, size_thresh: float, n_jobs: int,
+                               pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
+    """The Stage 2 work behind run_event_association (same arguments): creates the Time and node id
     indexes, clears old Stage 2 and stale Stage 3 outputs, finds the edges of every pair of
     consecutive time steps (one worker: in order, in this process; n_jobs > 1: in parallel
     tasks of pairs_per_task pairs, or one task per worker if pairs_per_task is None) and
-    writes them in batches of edge_batch_size. Returns the time split in seconds: db_setup,
-    find_edges, db_write, and worker_read / worker_compute (summed over workers)."""
-    # Cell areas (m^2) from the latitude: the same analytic spherical formula as Stage 1 (src/area.py).
+    writes them in batches of edge_batch_size, each task's edges as soon as it is done (while
+    the next tasks are still computing). Returns the time split in seconds: db_setup,
+    find_edges (without the writing), db_write, and worker_read / worker_compute (summed over
+    workers)."""
+    # Cell areas (m^2) from the latitude: the same analytic spherical formula as Stage 1 (src/gft/area.py).
     weights_flat, nlat, nlon = build_cell_area_weights(const_path, grid_size)
 
     logger.debug(
@@ -508,111 +518,93 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, neo4j_uri: str
         f"nlat={nlat}, nlon={nlon}, total={weights_flat.size}"
     )
 
-    # Settings every worker needs (each worker opens its own Neo4j connection).
-    worker_settings = dict(
-        neo4j_uri=neo4j_uri, neo4j_user=neo4j_user, neo4j_password=neo4j_password, database=database,
-        iou_thresh=iou_thresh, overlap_thresh=overlap_thresh, size_thresh=size_thresh,
-    )
-
-    neo_writer = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
-    t0 = time.time()
-    neo_writer.create_indexes("Time", "app_id")
-
-    # Clear previous Stage 2 and stale Stage 3 outputs.
-    neo_writer.clear_stage2_outputs()
+    # Settings every worker needs (each worker opens its own store).
+    worker_settings = dict(store=store, iou_thresh=iou_thresh, overlap_thresh=overlap_thresh,
+                           size_thresh=size_thresh)
 
     # Time split (seconds). worker_read / worker_compute are summed over all
     # workers (not wall-clock time), so only their ratio is meaningful.
-    timings = {"db_setup": time.time() - t0, "find_edges": 0.0, "db_write": 0.0,
+    timings = {"db_setup": 0.0, "find_edges": 0.0, "db_write": 0.0,
                "worker_read": 0.0, "worker_compute": 0.0}
 
-    # Build time strings.
-    times = []
-    t = start
-
-    while t <= end:
-        times.append(t.strftime(TIME_FMT))
-        t += step
-
-    pair_list = list(zip(times[:-1], times[1:]))
-
-    if not pair_list:
-        logger.warning("No time-step pairs to process.")
-        neo_writer.close()
-        return timings
-
-    logger.info(f"Total time-step pairs to process: {len(pair_list)}")
-
-    # One worker: all pairs in time order in this process, without tasks (as in Stage 1).
-    if n_jobs is None or n_jobs <= 1:
-        logger.info("Running Stage 2 sequentially...")
-
-        try:
-            t0 = time.time()
-            result = process_pair_chunk_joblib(pair_list, weights_flat, **worker_settings)
-            timings["find_edges"] = time.time() - t0
-            edges = result["edges"]
-
-            t0 = time.time()
-            for b in range(0, len(edges), edge_batch_size):
-                neo_writer.write_edges(edges[b:b + edge_batch_size])
-            timings["db_write"] = time.time() - t0
-
-            timings["worker_read"] = result["read_seconds"]
-            timings["worker_compute"] = result["compute_seconds"]
-
-            logger.debug(
-                f"{result['chunk_start']} -> {result['chunk_end']} | "
-                f"pairs={result['n_pairs']} edges={len(edges)}"
-            )
-
-        finally:
-            neo_writer.close()
-
-        return timings
-
-    # Parallel execution: tasks of pairs_per_task pairs, or one task per worker (coarse).
-    if pairs_per_task is None:
-        pair_chunks = split_into(pair_list, n_jobs)
-    else:
-        pair_chunks = chunk_list(pair_list, pairs_per_task)
-    task_size = "coarse: one per worker" if pairs_per_task is None else f"{pairs_per_task} pairs each"
-    logger.info(f"Running in parallel with n_jobs={n_jobs}: {len(pair_chunks)} tasks ({task_size})")
-
-    total_edges_written = 0
-
-    try:
+    with using_store(store) as writer:
         t0 = time.time()
-        results = Parallel(
-            n_jobs=n_jobs,
-            backend="loky",
-            verbose=10 if logger.isEnabledFor(logging.DEBUG) else 0
-        )(
-            delayed(process_pair_chunk_joblib)(chunk, weights_flat, **worker_settings)
-            for chunk in pair_chunks
-        )
-        timings["find_edges"] = time.time() - t0
+        writer.prepare(2)
 
-        for i, result in enumerate(results, start=1):
-            edges = result["edges"]
+        # Clear previous Stage 2 and stale Stage 3 outputs.
+        writer.clear_edges()
+        timings["db_setup"] = time.time() - t0
 
-            t0 = time.time()
-            for b in range(0, len(edges), edge_batch_size):
-                neo_writer.write_edges(edges[b:b + edge_batch_size])
-            timings["db_write"] += time.time() - t0
+        # Build time strings.
+        times = []
+        t = start
 
-            total_edges_written += len(edges)
+        while t <= end:
+            times.append(t.strftime(TIME_FMT))
+            t += step
+
+        pair_list = list(zip(times[:-1], times[1:]))
+
+        if not pair_list:
+            logger.warning("No time-step pairs to process.")
+            return timings
+
+        logger.info(f"Total time-step pairs to process: {len(pair_list)}")
+
+        def write(result: dict) -> None:
+            t_write = time.time()
+            writer.write_edges(edges_from_records(result["edges"]), batch_size=edge_batch_size)
+            timings["db_write"] += time.time() - t_write
             timings["worker_read"] += result["read_seconds"]
             timings["worker_compute"] += result["compute_seconds"]
 
+        # One worker: all pairs in time order in this process, without tasks (as in Stage 1).
+        if n_jobs is None or n_jobs <= 1:
+            logger.info("Running Stage 2 sequentially...")
+            t0 = time.time()
+            result = process_pair_chunk_joblib(pair_list, weights_flat, **worker_settings)
+            timings["find_edges"] = time.time() - t0
+            write(result)
             logger.debug(
-                f"[chunk {i}/{len(results)}] "
                 f"{result['chunk_start']} -> {result['chunk_end']} | "
-                f"pairs={result['n_pairs']} edges={len(edges)} "
-                f"total_edges={total_edges_written}"
+                f"pairs={result['n_pairs']} edges={len(result['edges'])}"
             )
+        else:
+            # Parallel execution: tasks of pairs_per_task pairs, or one task per worker (coarse).
+            if pairs_per_task is None:
+                pair_chunks = split_into(pair_list, n_jobs)
+            else:
+                pair_chunks = chunk_list(pair_list, pairs_per_task)
+            task_size = "coarse: one per worker" if pairs_per_task is None else f"{pairs_per_task} pairs each"
+            logger.info(f"Running in parallel with n_jobs={n_jobs}: {len(pair_chunks)} tasks ({task_size})")
 
-    finally:
-        neo_writer.close()
+            total_edges_written = 0
+            t0 = time.time()
+            # Results come back in task order as they finish; each is written while later tasks
+            # are still computing.
+            results = Parallel(
+                n_jobs=n_jobs,
+                backend="loky",
+                return_as="generator",
+                verbose=10 if logger.isEnabledFor(logging.DEBUG) else 0
+            )(
+                delayed(process_pair_chunk_joblib)(chunk, weights_flat, **worker_settings)
+                for chunk in pair_chunks
+            )
+            for i, result in enumerate(results, start=1):
+                write(result)
+                total_edges_written += len(result["edges"])
+                logger.debug(
+                    f"[chunk {i}/{len(pair_chunks)}] "
+                    f"{result['chunk_start']} -> {result['chunk_end']} | "
+                    f"pairs={result['n_pairs']} edges={len(result['edges'])} "
+                    f"total_edges={total_edges_written}"
+                )
+            # finding edges: the parallel part, without the writing done meanwhile
+            timings["find_edges"] = time.time() - t0 - timings["db_write"]
+
+        t0 = time.time()
+        writer.flush()
+        timings["db_write"] += time.time() - t0
 
     return timings

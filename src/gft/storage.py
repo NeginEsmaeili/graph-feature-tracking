@@ -33,7 +33,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import xarray as xr
 
-from src.neo4j_client import Neo4jClient
+from gft.neo4j_client import Neo4jClient
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -147,7 +147,7 @@ def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_
     protected_databases. Both databases are checkpointed so their store files on disk hold
     all of their data."""
     from neo4j import GraphDatabase
-    from src.stage1 import run_object_identification
+    from gft.stage1 import run_object_identification
 
     for name in (empty_db, nodes_db):
         if name in protected_databases:

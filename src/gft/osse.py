@@ -38,10 +38,13 @@ from tatc import utils
 from tatc.analysis import compute_ground_track
 from tatc.schemas import Instrument, Satellite, SunSynchronousOrbit
 
-from src.neo4j_client import Neo4jClient, TIME_FMT
+from gft.graph.schema import TIME_FMT
+from gft.graph.store import resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from gft.graph.store import GraphStore, StoreSpec
 
 # File names inside the OSSE output folder.
 TRUTH_NODES_CSV = "truth_nodes_southwest.csv"
@@ -84,31 +87,52 @@ def ltan_minutes_to_time_obj(ltan_minutes: int) -> time:
 # STEP 1: EXPORT STORMS FROM THE GRAPH
 # ==========================================================
 
-def export_truth_storms(output_dir: str, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
-                        database: str, start_time: str, end_time: str,
-                        region: tuple[float, float, float, float], min_lineage_node_count: int) -> pd.DataFrame:
+# The storm columns of the truth table (TRUTH_NODES_CSV): graph node column -> name in the table
+TRUTH_COLUMNS = {
+    "node_id": "app_id", "time": "time", "label": "cluster_id", "lon": "lon", "lat": "lat",
+    "lineage": "Root_ID", "branch": "Global_ID", "n_cells": "number_of_cells", "area_m2": "area",
+    "mean_PRECTOT": "Average_Precipitation", "max_PRECTOT": "Max_Precipitation",
+    "integral_PRECTOT": "Total_Weighted_Precipitation", "relative_age": "relative_age",
+    "age_min": "absolute_age_min",
+}
+
+
+def read_region_storms(graph: GraphStore, *, start_time: str, end_time: str,
+                       region: tuple[float, float, float, float]) -> tuple[pd.DataFrame, int]:
+    """The storms whose centroid is inside region (lon_min, lon_max, lat_min, lat_max) with time
+    from start_time to end_time (inclusive), as the truth table (TRUTH_COLUMNS, time as text,
+    ordered by time and label), and the number of edges with both storms among them."""
+    nodes = graph.read_nodes(start=start_time, end=end_time, bbox=region, columns=list(TRUTH_COLUMNS))
+    nodes = nodes.sort_values(["time", "label"], kind="stable")
+    ids = nodes["node_id"].tolist()
+    n_edges = len(graph.read_edges(parents=ids, children=ids)) if ids else 0
+    truth_df = nodes.rename(columns=TRUTH_COLUMNS).reset_index(drop=True)
+    truth_df["time"] = truth_df["time"].dt.strftime(TIME_FMT)
+    for c in ("relative_age", "absolute_age_min"):
+        truth_df[c] = truth_df[c].astype(float).fillna(0.0)
+    return truth_df, n_edges
+
+
+def export_truth_storms(output_dir: str, *, start_time: str, end_time: str,
+                        region: tuple[float, float, float, float], min_lineage_node_count: int,
+                        store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                        neo4j_user: str | None = None, neo4j_password: str | None = None,
+                        database: str | None = None) -> pd.DataFrame:
     """Reads the storm objects of the region (lon_min, lon_max, lat_min, lat_max) between
-    start_time and end_time from Neo4j, with lineage IDs and ages, and saves to output_dir:
+    start_time and end_time from the graph (`store`, or else the Neo4j database of the neo4j_*
+    settings), with lineage IDs and ages, and saves to output_dir:
     TRUTH_NODES_CSV (the storms), TRUTH_LINEAGES_CSV (lifetime and size of every lineage) and
     TRUTH_LINEAGES_LONG_CSV (lineages with at least min_lineage_node_count storms). Prints the
-    subset numbers the paper reports (see truth_subset_summary). Read-only on the database."""
+    subset numbers the paper reports (see truth_subset_summary). Read-only on the graph."""
     truth_start = perf_counter()
-    lon_min, lon_max, lat_min, lat_max = region
-    box_params = dict(
-        start_time=start_time, end_time=end_time,
-        lon_min=lon_min, lon_max=lon_max, lat_min=lat_min, lat_max=lat_max,
-    )
-
-    neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
-    try:
-        truth_df = neo.read_region_nodes(**box_params)
-        n_edges = neo.count_region_edges(**box_params)
-    finally:
-        neo.close()
+    spec = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                         neo4j_password=neo4j_password, database=database)
+    with using_store(spec) as graph:
+        truth_df, n_edges = read_region_storms(graph, start_time=start_time, end_time=end_time, region=region)
 
     if truth_df.empty:
         raise RuntimeError(
-            "No truth nodes were returned. Check database name, time window, and region bounds."
+            "No truth nodes were returned. Check the graph store, time window, and region bounds."
         )
 
     truth_df["time_dt"] = pd.to_datetime(truth_df["time"], format=TIME_FMT, utc=True)

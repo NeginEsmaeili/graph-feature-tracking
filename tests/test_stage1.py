@@ -1,4 +1,4 @@
-"""Stage 1 -- storm-object identification (src/stage1.py).
+"""Stage 1 -- storm-object identification (src/gft/stage1.py).
 
 Small made-up grids whose correct answer follows from the identification rules:
 a cell is cold when LWTUP < sigma * T^4 with T = 220 K; cold cells sharing an edge
@@ -13,7 +13,7 @@ import pytest
 import xarray as xr
 from shapely import wkt
 
-from src.stage1 import (build_bbox_wkt, merge_antimeridian_labels, process_frame, process_frame_chunk,
+from gft.stage1 import (build_bbox_wkt, merge_antimeridian_labels, process_frame, process_frame_chunk,
                         run_node_generation, seam_safe_lon_mean)
 
 THRESHOLD = 5.67037e-8 * 220 ** 4      # sigma * T^4, T = 220 K (about 132.83 W m-2)
@@ -108,8 +108,9 @@ def test_storm_on_both_sides_of_the_antimeridian_is_one_storm():
     assert s["centroid_x"] == pytest.approx(179.75)      # midpoint across the seam, not ~0
     boxes = wkt.loads(s["bbox_geometry"])
     assert boxes.geom_type == "MultiPolygon"
-    assert sorted(g.bounds for g in boxes.geoms) == pytest.approx(
-        sorted([(179.5, 0.5, 180.0, 1.0), (-180.0, 0.5, -179.5, 1.0)]))
+    for got, expected in zip(sorted(g.bounds for g in boxes.geoms),
+                             [(-180.0, 0.5, -179.5, 1.0), (179.5, 0.5, 180.0, 1.0)]):
+        assert got == pytest.approx(expected)
 
 
 def test_diagonal_neighbours_across_the_antimeridian_are_one_storm():
