@@ -187,6 +187,13 @@ def test_clear_window_logs_what_is_outside(store, caplog):
         clear_window(store, "nodes", T1, T1, "some")
 
 
+def test_clear_window_without_bounds_clears_everything(store):
+    from gft.graph.store import clear_window
+    clear_window(store, "nodes", None, None, "all")
+    assert store.read_nodes().empty and store.read_edges().empty
+    clear_window(store, "edges", None, None, "window")         # nothing left: no error
+
+
 def test_reading_nodes_and_edges_by_filter(store):
     filled(store)
     gid, rid, _ = assign_lineage(store.read_graph())

@@ -569,7 +569,7 @@ def clear_window(writer: GraphStore, kind: str, start, end, scope: str) -> None:
         e = writer.read_edges()
         n_outside = int((~(_in_window(e["parent_time"], start, end)
                            & _in_window(e["child_time"], start, end))).sum())
-    window = f"{_timestamp(start):%Y-%m-%d %H:%M} to {_timestamp(end):%Y-%m-%d %H:%M}"
+    window = " to ".join("open" if t is None else f"{_timestamp(t):%Y-%m-%d %H:%M}" for t in (start, end))
     if scope == "all":
         if n_outside:
             logger.warning(f"Deleting all {kind}, also {n_outside:,} outside the window {window} "

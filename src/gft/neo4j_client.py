@@ -58,8 +58,11 @@ class Neo4jClient:
     """Connection to one Neo4j database (`database`) and the queries GFT needs; close() when done."""
 
     def __init__(self, uri: str, user: str, password: str, database: str) -> None:
-        """Opens a driver for the Neo4j server at uri; every query runs on `database`."""
-        self.driver = graph_database().driver(uri, auth=(user, password))
+        """Opens a driver for the Neo4j server at uri; every query runs on `database`. Neo4j's
+        notices about unknown labels or properties are off: a new database has none yet, and the
+        stages read it before writing (other notices, such as deprecations, stay on)."""
+        self.driver = graph_database().driver(uri, auth=(user, password),
+                                              notifications_disabled_classifications=["UNRECOGNIZED"])
         self.database = database
 
     def close(self) -> None:
