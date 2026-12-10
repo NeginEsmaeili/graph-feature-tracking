@@ -5,38 +5,34 @@ Each worker opens the NetCDF once and processes a chunk of time steps.
 run_object_identification() runs the whole stage; the pipeline notebook's Stage 1 cell sets
 its settings (number of workers, threshold, batch size, ...).
 
-Antimeridian handling (the grid wraps at +/-180 degrees longitude):
-  - Centroid: a plain mean of longitudes breaks for any object whose cells
-    straddle the +/-180 seam (e.g. cells at 179.5 and -180.0 average to ~0,
-    the opposite side of the planet), so seam-crossing objects use a
-    wrap-aware longitude mean, which is bit-identical to the plain mean for
-    every object that does NOT cross the seam.
-  - Connected components: scipy.ndimage.label treats the longitude grid as a
-    flat rectangle, so a single storm straddling the seam would come out as
-    two objects; label components that are 8-neighborhood-adjacent across
-    the seam (column 0 <-> column ncols-1) are merged, which is the actual
-    geographic neighbor relationship on this periodic 0.5deg global grid.
-  - Bounding box: a seam-crossing object's bbox is a MULTIPOLYGON with one
-    rectangle per side of the seam, instead of a single POLYGON that would
-    incorrectly span the entire globe.
+The storms are found by TAT-C (tatc.preprocess.find_features): a cell is cold when
+LWTUP < lwtup_threshold, and cold cells sharing an edge or a corner form one storm object,
+also across the +/-180 antimeridian when the grid goes around the globe. Every cell is
+weighted by its exact spherical area (gft.area, the same areas Stage 2's overlaps use), given
+to TAT-C as the mask's `cell_area` coordinate:
+  - area: the sum of the cells' areas;
+  - centroid: the area-weighted mean of the cells' unit vectors (so a storm across the
+    antimeridian gets a centroid next to it, not on the other side of the planet);
+  - Average_Precipitation: the area-weighted mean; Total_Weighted_Precipitation: the sum of
+    precipitation times area (the precipitation rate integrated over the storm);
+  - bbox_geometry: the bounds of the polygon of the storm's cells (cell edges halfway
+    between the cell centers); one rectangle per side for a storm across the antimeridian.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import time
-from datetime import timezone
+from datetime import timedelta, timezone
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
-import scipy.ndimage as ndi
 import xarray as xr
 from joblib import Parallel, delayed
 
 from gft.area import build_cell_area_weights
-from gft.graph.schema import nodes_from_records
+from gft.graph.schema import TIME_FMT, nodes_from_records
 from gft.graph.store import resolve_store, using_store
 
 if TYPE_CHECKING:
@@ -46,326 +42,155 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Time steps given to one find_features call (bounds a worker's memory on the global grid).
+FRAMES_PER_CALL = 48
+# Each feature's frame duration (TAT-C needs one for a single time step); the graph keeps only
+# the time step, not the frame, so its value does not change any node.
+FRAME_DURATION = timedelta(hours=1)
+# Within this distance (degrees) of +/-180, a polygon part touches the antimeridian.
+_SEAM_TOLERANCE = 1e-9
 
-def merge_antimeridian_labels(labels: np.ndarray, num_features: int) -> tuple[np.ndarray, int]:
+
+def utc_naive(t: datetime | pd.Timestamp) -> np.datetime64:
+    """A time as the naive UTC datetime64 the data file uses (aware times converted to UTC)."""
+    stamp = pd.Timestamp(t)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return np.datetime64(stamp.to_datetime64())
+
+
+def _box_wkt(bounds: tuple[float, float, float, float]) -> str:
+    """One WKT rectangle ring from (min lon, min lat, max lon, max lat)."""
+    x0, y0, x1, y1 = (float(v) for v in bounds)
+    return f"(({x0} {y0}, {x1} {y0}, {x1} {y1}, {x0} {y1}, {x0} {y0}))"
+
+
+def bbox_wkt(geometry) -> tuple[str, bool]:
+    """The bounding box of a storm's polygon as WKT, and whether the polygon crosses the
+    antimeridian. Across the antimeridian (TAT-C splits the polygon there), a MULTIPOLYGON
+    with one rectangle per side, the side near +180 first; otherwise one POLYGON."""
+    parts = list(getattr(geometry, "geoms", [geometry]))
+    crosses = (any(p.bounds[2] >= 180 - _SEAM_TOLERANCE for p in parts)
+               and any(p.bounds[0] <= -180 + _SEAM_TOLERANCE for p in parts))
+    if not crosses:
+        return "POLYGON" + _box_wkt(geometry.bounds), False
+    boxes = []
+    for side in ([p for p in parts if p.centroid.x > 0], [p for p in parts if p.centroid.x <= 0]):
+        if side:
+            b = np.array([p.bounds for p in side])
+            boxes.append(_box_wkt((b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max())))
+    return "MULTIPOLYGON(" + ", ".join(boxes) + ")", True
+
+
+def _cells_by_label(labels: np.ndarray) -> dict[int, list[int]]:
+    """The flat indices (row * ncols + col, ascending) of the cells of each label of one frame."""
+    flat = labels.ravel()
+    index = np.flatnonzero(flat)
+    label = flat[index]
+    order = np.argsort(label, kind="stable")
+    bounds = np.flatnonzero(np.diff(label[order])) + 1
+    return {int(label[g[0]]): index[g].tolist() for g in np.split(order, bounds) if len(g)}
+
+
+def find_storms(ds: xr.Dataset, times: list[datetime], lwtup_threshold: float,
+                const_area: np.ndarray) -> list[dict]:
     """
-    Merge connected-component labels that are 8-neighborhood-adjacent
-    across the longitude seam (last column <-> first column).
-
-    scipy.ndimage.label only sees a flat rectangular array and has no
-    concept of the grid wrapping in longitude, so a single physical storm
-    straddling +/-180 can come out as two separate labels. This performs
-    the same merge that labeling on a periodic (cylindrical) grid would
-    have produced, using a union-find over the existing labels — much
-    cheaper than re-running connected-component labeling on a wrapped grid.
-
-    Verified against an explicit periodic-adjacency graph (8-neighborhood,
-    longitude wrapped) on randomized synthetic masks: this seam-merge
-    approach reproduces the same object partition in every trial, so it is
-    not an approximation.
-
-    Returns (relabeled_array, new_num_features) with contiguous labels
-    1..new_num_features (0 = background), independent of parent-array dtype.
+    The storm objects at the given times of an open dataset (LWTUP and PRECTOT over time, lat,
+    lon); times not in the file are skipped. const_area: cell areas (m^2) as a (lat, lon) grid
+    in the file's order. Returns one dict per storm, ordered by time then cluster_id: time,
+    cluster_id (label in its time step, 1, 2, ...), app_id (time + hash of the cells),
+    number_of_cells, centroid_x / centroid_y (degrees), bbox_geometry (WKT),
+    Average_ / Max_ / Total_Weighted_Precipitation, area (m^2), cells (flat indices) and
+    crosses_antimeridian.
     """
-    if num_features == 0:
-        return labels, 0
+    # pylint: disable=import-outside-toplevel
+    from tatc.preprocess import find_features
 
-    ncols = labels.shape[1]
-    nrows = labels.shape[0]
-
-    parent = np.arange(num_features + 1)
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-
-    west_col = labels[:, 0]
-    east_col = labels[:, ncols - 1]
-
-    east_rows = np.nonzero(east_col)[0]
-    for r in east_rows:
-        east_label = int(east_col[r])
-        for dr in (-1, 0, 1):
-            rr = r + dr
-            if 0 <= rr < nrows:
-                west_label = int(west_col[rr])
-                if west_label > 0:
-                    union(east_label, west_label)
-
-    roots = np.array([find(i) for i in range(num_features + 1)])
-    old_to_new = {}
-    for old_id in range(1, num_features + 1):
-        r = roots[old_id]
-        if r not in old_to_new:
-            old_to_new[r] = len(old_to_new) + 1
-
-    lut = np.zeros(num_features + 1, dtype=labels.dtype)
-    for old_id in range(1, num_features + 1):
-        lut[old_id] = old_to_new[roots[old_id]]
-
-    new_labels = lut[labels]
-    return new_labels, len(old_to_new)
-
-
-def seam_safe_lon_mean(lons_deg: np.ndarray | list[float]) -> float:
-    """
-    Mean longitude that is safe across the +/-180 antimeridian.
-
-    For an object whose cells do NOT cross the seam, this returns exactly
-    the same value as a plain arithmetic mean (verified: zero difference
-    against plain-mean on non-crossing synthetic clusters, so this does not
-    change any previously-reported non-crossing centroid).
-
-    For an object that DOES cross the seam, treats longitudes as points on
-    a circle, finds the largest empty gap around that circle, and "cuts"
-    the circle open there instead of always at +/-180 — equivalent to
-    antimeridian cutting / longitude unwrapping used for date-line-crossing
-    geometry in GIS. The values become an ordinary non-wrapping range, and
-    a normal arithmetic mean is taken.
-    """
-    lons = np.mod(np.asarray(lons_deg, dtype=float) + 180.0, 360.0) - 180.0
-    uniq = np.unique(lons)
-    if uniq.size == 1:
-        return float(uniq[0])
-    gaps = np.diff(np.append(uniq, uniq[0] + 360.0))
-    cut_after = uniq[np.argmax(gaps)]
-    unwrapped = np.where(lons <= cut_after, lons, lons - 360.0)
-    mean_unwrapped = float(np.mean(unwrapped))
-    return (mean_unwrapped + 180.0) % 360.0 - 180.0
-
-
-def build_bbox_wkt(cluster_lats: np.ndarray, cluster_lons: np.ndarray, grid_size: float, spans_seam: bool) -> str:
-    """
-    Bounding-box WKT for one object. If the object crosses the antimeridian,
-    returns a MULTIPOLYGON with one rectangle per side of the seam instead
-    of a single POLYGON that would otherwise incorrectly span the globe
-    (Shapely's wkt.loads, used everywhere this property is read downstream,
-    parses MULTIPOLYGON natively).
-    """
-    min_lat = float(np.min(cluster_lats))
-    max_lat = float(np.max(cluster_lats) + grid_size)
-
-    if not spans_seam:
-        min_lon = float(np.min(cluster_lons))
-        max_lon = float(np.max(cluster_lons) + grid_size)
-        return (
-            f"POLYGON(({min_lon} {min_lat}, {max_lon} {min_lat}, "
-            f"{max_lon} {max_lat}, {min_lon} {max_lat}, {min_lon} {min_lat}))"
+    in_file = set(ds["time"].values)
+    wanted = [t for t in dict.fromkeys(utc_naive(t) for t in times) if t in in_file]
+    records = []
+    for b in range(0, len(wanted), FRAMES_PER_CALL):
+        subset = ds.sel(time=wanted[b:b + FRAMES_PER_CALL])
+        lwtup = subset["LWTUP"]
+        mask = (lwtup < lwtup_threshold).assign_coords(cell_area=(lwtup.dims[1:], const_area))
+        features, labels = find_features(
+            mask, variables={"PRECTOT": subset["PRECTOT"]}, reductions=("mean", "max", "integral"),
+            frame_duration=FRAME_DURATION, connectivity=2, return_labels=True,
         )
+        labels = labels.transpose("time", *lwtup.dims[1:]).to_numpy()
+        for frame, group in features.groupby("frame", sort=True):
+            cells = _cells_by_label(labels[frame])
+            for row in group.itertuples(index=False):
+                flat = cells[int(row.label)]
+                when = pd.Timestamp(row.time)
+                stable_hash = hashlib.sha1(",".join(map(str, flat)).encode()).hexdigest()[:10]
+                bbox, crosses = bbox_wkt(row.geometry)
+                records.append({
+                    "time": when.strftime(TIME_FMT),
+                    "cluster_id": int(row.label),
+                    "app_id": f"{when.strftime('%Y%m%d%H%M')}_{stable_hash}",
+                    "number_of_cells": int(row.n_cells),
+                    "centroid_x": float(row.lon),
+                    "centroid_y": float(row.lat),
+                    "bbox_geometry": bbox,
+                    "Average_Precipitation": float(row.mean_PRECTOT),
+                    "Max_Precipitation": float(row.max_PRECTOT),
+                    "Total_Weighted_Precipitation": float(row.integral_PRECTOT),
+                    "area": float(row.area_m2),
+                    "cells": flat,
+                    "crosses_antimeridian": crosses,
+                })
+    return records
 
-    # Seam-crossing: one box for the storm's west side, just west of the
-    # antimeridian (lon > 0, near +180), and one for its east side, just east
-    # of it (lon <= 0, near -180), each in its own longitude range.
-    west_lons = cluster_lons[cluster_lons > 0]   # near +180
-    east_lons = cluster_lons[cluster_lons <= 0]  # near -180
 
-    polys = []
-    if west_lons.size:
-        wmin, wmax = float(np.min(west_lons)), float(np.max(west_lons) + grid_size)
-        polys.append(
-            f"(({wmin} {min_lat}, {wmax} {min_lat}, {wmax} {max_lat}, "
-            f"{wmin} {max_lat}, {wmin} {min_lat}))"
-        )
-    if east_lons.size:
-        emin, emax = float(np.min(east_lons)), float(np.max(east_lons) + grid_size)
-        polys.append(
-            f"(({emin} {min_lat}, {emax} {min_lat}, {emax} {max_lat}, "
-            f"{emin} {max_lat}, {emin} {min_lat}))"
-        )
-    return "MULTIPOLYGON(" + ", ".join(polys) + ")"
-
-
-def process_frame(ds: xr.Dataset, plot_time: datetime, lwtup_threshold: float, const_area: np.ndarray,
-                  grid_size: float) -> list[dict]:
-    """
-    ds: opened xarray Dataset (already loaded once in the worker)
-    plot_time: Python datetime (tz-aware or naive)
-    returns: list of cluster dicts (ready for Neo4j save)
-
-    The storm objects at one time step: a cell is cold when LWTUP < lwtup_threshold
-    (W m-2); cold cells sharing an edge or a corner form one object, also across the
-    +/-180 seam. const_area: cell areas (m^2) as a (lat, lon) grid. Each dict has time,
-    cluster_id, app_id, number_of_cells, centroid_x / centroid_y (degrees), bbox_geometry
-    (WKT), Average_ / Max_ / Total_Weighted_Precipitation, area (m^2), cells (flat
-    indices) and crosses_antimeridian. A time not in the file gives [].
-    """
-
-    pt64 = np.datetime64(plot_time.replace(tzinfo=None))
-
-    try:
-        subset = ds.sel(time=pt64)
-    except KeyError:
-        return []
-
-    # Extract arrays (numpy)
-    lwtup = subset["LWTUP"].values   # shape (lat, lon)
-    precip = subset["PRECTOT"].values
-    lats = subset.lat.values
-    lons = subset.lon.values
-
-    cold_cloud_mask = lwtup < lwtup_threshold
-
-    # 8-neighborhood connectivity (structure=np.ones((3,3))): cells sharing an
-    # edge OR a corner belong to the same object -- this is what groups raw
-    # grid cells into a single storm-object instance (a "node" in the graph).
-    labels, num_features = ndi.label(cold_cloud_mask, structure=np.ones((3, 3)))
-
-    if num_features == 0:
-        return []
-
-    # Join objects that touch across the +/-180 seam (ndi.label sees a flat grid).
-    labels, num_features = merge_antimeridian_labels(labels, num_features)
-
-    slices = ndi.find_objects(labels)
-    results = []
-
-    # precompute ncols for flat index
-    ncols = lons.size
-
-    for cluster_id, slc in enumerate(slices, start=1):
-        if slc is None:
-            # possible after relabeling: a merged label may leave gaps
-            # in the 1..num_features range with no ndi.find_objects slice
-            continue
-
-        sub_labels = labels[slc]
-        cluster_mask = (sub_labels == cluster_id)
-        if not np.any(cluster_mask):
-            continue
-
-        # indices within bounding box
-        coords = np.column_stack(np.where(cluster_mask))  # coords in subarray space
-
-        # convert to global indices
-        row_offset = slc[0].start
-        col_offset = slc[1].start
-
-        rows = coords[:, 0] + row_offset
-        cols = coords[:, 1] + col_offset
-
-        num_cells = int(len(rows))
-
-        # precipitation stats
-        cluster_precip = precip[rows, cols]
-        # handle NaNs defensively
-        if np.all(np.isnan(cluster_precip)):
-            max_precip = float("nan")
-            avg_precip = float("nan")
-        else:
-            max_precip = float(np.nanmax(cluster_precip))
-            avg_precip = float(np.nanmean(cluster_precip))
-
-        # centroid (lon, lat)
-        cluster_lats = lats[rows]
-        cluster_lons = lons[cols]
-
-        # An object spans the seam iff it has cells in BOTH edge columns
-        # (0 and ncols-1). This is only possible after the seam merge
-        # above joined truly-adjacent components across the boundary.
-        spans_seam = bool(np.any(cols == 0)) and bool(np.any(cols == ncols - 1))
-
-        # Seam-crossing objects get the seam-safe longitude mean; all others the plain mean.
-        centroid_x = seam_safe_lon_mean(cluster_lons) if spans_seam else float(np.mean(cluster_lons))
-        centroid_y = float(np.mean(cluster_lats))
-
-        # area: sum of the cells' areas (m^2)
-        cluster_area = float(np.sum(const_area[rows, cols]))
-        weighted_total = avg_precip * cluster_area if not math.isnan(avg_precip) else float("nan")
-
-        # compact cell representation: flat indices
-        # flat_index = row * ncols + col (0-based)
-        flat_indices = (rows * ncols + cols).astype(int).tolist()
-
-        bbox_wkt = build_bbox_wkt(cluster_lats, cluster_lons, grid_size, spans_seam)   # two boxes if it crosses the seam
-
-        cell_key = ",".join(map(str, sorted(flat_indices)))
-        stable_hash = hashlib.sha1(cell_key.encode()).hexdigest()[:10]
-
-        results.append({
-            "time": plot_time.strftime("%Y-%m-%d %H:%M"),
-            "cluster_id": int(cluster_id),
-            "app_id": f"{plot_time.strftime('%Y%m%d%H%M')}_{stable_hash}",
-            "number_of_cells": num_cells,
-            "centroid_x": centroid_x,
-            "centroid_y": centroid_y,
-            "bbox_geometry": bbox_wkt,
-            "Average_Precipitation": avg_precip,
-            "Max_Precipitation": max_precip,
-            "Total_Weighted_Precipitation": weighted_total,
-            "area": cluster_area,
-            "cells": flat_indices,
-            "crosses_antimeridian": spans_seam,
-        })
-
-    return results
+def process_frame(ds: xr.Dataset, plot_time: datetime, lwtup_threshold: float,
+                  const_area: np.ndarray) -> list[dict]:
+    """The storm objects at one time step (find_storms); a time not in the file gives []."""
+    return find_storms(ds, [plot_time], lwtup_threshold, const_area)
 
 # ===============================
 # Worker: process a chunk of times (each worker opens dataset once)
 # ===============================
 
 def process_frame_chunk(times_chunk: list[datetime], met_path: str, lwtup_threshold: float,
-                        const_area: np.ndarray, grid_size: float) -> list[dict]:
+                        const_area: np.ndarray) -> list[dict]:
     """
     times_chunk: list of python datetime objects
     Each worker opens met_path once and processes all times in the chunk.
-    Returns the storm dicts of all those times (process_frame).
+    Returns the storm dicts of all those times (find_storms).
     """
     if len(times_chunk) == 0:
         return []
-
-    ds = xr.open_dataset(met_path, decode_times=True)
-    out = []
-    try:
-        for t in times_chunk:
-            out.extend(process_frame(ds, t, lwtup_threshold, const_area, grid_size))
-    finally:
-        ds.close()
-    return out
+    with xr.open_dataset(met_path, decode_times=True) as ds:
+        return find_storms(ds, list(times_chunk), lwtup_threshold, const_area)
 
 # ===============================
 # RUNNER (chunked parallel)
 # ===============================
 
 def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_path: str, lwtup_threshold: float,
-                        const_area: np.ndarray, grid_size: float) -> list[dict]:
+                        const_area: np.ndarray) -> list[dict]:
     """
-    start, end : datetime objects (aware or naive UTC)
+    start, end : datetime objects (aware, or naive UTC)
     n_jobs : number of parallel workers (1 == no-parallel)
     returns: list of cluster dicts
     """
-    # build times list once (lightweight)
     with xr.open_dataset(met_path, decode_times=True) as ds:
-        times = pd.to_datetime(ds.time.values, utc=True)
+        times = pd.DatetimeIndex(ds.time.values)
 
-    mask = (times >= pd.Timestamp(start)) & (times <= pd.Timestamp(end))
-    times_to_process = [t.to_pydatetime() for t in times[mask]]
+    times_to_process = [t.to_pydatetime() for t in times[(times >= utc_naive(start)) & (times <= utc_naive(end))]]
 
     logger.info(f"Processing {len(times_to_process)} time steps with n_jobs={n_jobs}...")
 
     if n_jobs is None or n_jobs <= 1:
-        # single-worker: open dataset once in main process
-        ds = xr.open_dataset(met_path, decode_times=True)
-        try:
-            all_clusters = []
-            for t in times_to_process:
-                all_clusters.extend(process_frame(ds, t, lwtup_threshold, const_area, grid_size))
-        finally:
-            ds.close()
-        return all_clusters
+        return process_frame_chunk(times_to_process, met_path, lwtup_threshold, const_area)
 
     # split into chunks for each worker
-    chunks = np.array_split(times_to_process, n_jobs)
+    chunks = np.array_split(np.array(times_to_process, dtype=object), n_jobs)
 
     # Launch parallel workers; each worker opens the dataset once
     results = Parallel(n_jobs=n_jobs, backend="loky")(
-        delayed(process_frame_chunk)(list(chunk), met_path, lwtup_threshold, const_area, grid_size) for chunk in chunks
+        delayed(process_frame_chunk)(list(chunk), met_path, lwtup_threshold, const_area) for chunk in chunks
     )
 
     # flatten
@@ -382,7 +207,7 @@ def run_object_identification(start: datetime, end: datetime, *, met_path: str, 
                               database: str | None = None) -> dict[str, float]:
     """
     Stage 1 end to end: find the storm objects at every time step from start
-    to end (treated as UTC) and save them as the graph's nodes, replacing the
+    to end (naive times are UTC) and save them as the graph's nodes, replacing the
     ones already there. Prints the total time and how it splits between
     finding storms and the database work, and returns those times (seconds)
     as a dict. The graph is kept in `store` (gft.graph: a MemoryStore, a
@@ -400,15 +225,15 @@ def run_object_identification(start: datetime, end: datetime, *, met_path: str, 
 
     start_time = time.time()
 
-    start = start.replace(tzinfo=timezone.utc)
-    end   = end.replace(tzinfo=timezone.utc)
+    # naive times are UTC; aware times are converted to UTC
+    start, end = (pd.Timestamp(utc_naive(t)).tz_localize(timezone.utc).to_pydatetime() for t in (start, end))
 
     # Time split: finding storms (parallel workers) vs the database work.
     t0 = time.time()
     cluster_data = run_node_generation(
         start, end, n_jobs=n_jobs,
         met_path=met_path, lwtup_threshold=lwtup_threshold,
-        const_area=const_area, grid_size=grid_size,
+        const_area=const_area,
     )
     t_find = time.time() - t0
     logger.info(f"Total clusters detected: {len(cluster_data)}")

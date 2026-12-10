@@ -271,7 +271,7 @@ def expected_graph(met_path):
     start = T0.replace(tzinfo=timezone.utc)            # as run_object_identification passes it
     storms = run_node_generation(start, start + timedelta(hours=3), n_jobs=1, met_path=met_path,
                                  lwtup_threshold=settings.LWTUP_THRESHOLD,
-                                 const_area=weights.reshape(nlat, nlon), grid_size=0.5)
+                                 const_area=weights.reshape(nlat, nlon))
     nodes = nodes_from_records(storms)
     frames = []
     for k in range(len(FRAMES_COLD)):

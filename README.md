@@ -28,7 +28,7 @@ run_object_identification(start, end, store=ParquetSpec("graph"), met_path=..., 
 
 | Stage | Does | Writes to Neo4j | Code |
 |---|---|---|---|
-| 1 — Object identification | finds cold-cloud storm objects at every time step: cells with LWTUP < σ·(220 K)⁴, grouped by 8-neighbour connectivity (including across the ±180° antimeridian) | `ClusterRaw` nodes with time, cells, centroid, bounding box, area, precipitation | `src/gft/stage1.py` |
+| 1 — Object identification | finds cold-cloud storm objects at every time step with TAT-C's `find_features`: cells with LWTUP < σ·(220 K)⁴, grouped by 8-neighbour connectivity (including across the ±180° antimeridian), each cell weighted by its exact spherical area | `ClusterRaw` nodes with time, cells, area-weighted centroid, bounding box (of the cells' edges), area, precipitation (area-weighted mean, maximum, and the total: sum of precipitation × area) | `src/gft/stage1.py` |
 | 2 — Event association | links storms at consecutive time steps by area-weighted IoU (> 0.50: persistence) and directional overlap (> 0.07 into or from several storms: split / merge / split+merge) | `EVOLVES_TO` edges with type, IoU, overlap, relative area change, velocity | `src/gft/stage2.py` |
 | 3 — Lineage assignment | assigns `Root_ID` (lineage) and `Global_ID` (branch) in time order, then each storm's absolute and relative age in its lineage | lineage IDs and ages on the nodes | `src/gft/stage3.py` |
 

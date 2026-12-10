@@ -34,14 +34,14 @@ NODE_PROPERTIES: dict[str, str] = {
     "label": "Cluster_ID",                          # label in its time step (1, 2, ...)
     "n_cells": "number_of_cells",
     "area_m2": "area",
-    "lon": "centroid_x",                            # degrees
+    "lon": "centroid_x",                            # degrees (area-weighted centroid)
     "lat": "centroid_y",                            # degrees
-    "bbox_wkt": "bbox_geometry",                    # WKT (POLYGON, or MULTIPOLYGON across the seam)
-    "mean_PRECTOT": "Average_Precipitation",        # kg m-2 s-1
+    "bbox_wkt": "bbox_geometry",                    # WKT, of the cells' edges (MULTIPOLYGON across the seam)
+    "mean_PRECTOT": "Average_Precipitation",        # kg m-2 s-1, area-weighted mean
     "max_PRECTOT": "Max_Precipitation",             # kg m-2 s-1
-    "integral_PRECTOT": "Total_Weighted_Precipitation",
+    "integral_PRECTOT": "Total_Weighted_Precipitation",  # kg s-1: sum of precipitation x cell area
     "cells": "cells",                               # flat grid indices, row * ncols + col
-    "crosses_antimeridian": "crosses_antimeridian",
+    "crosses_antimeridian": "crosses_antimeridian", # its cells' polygon crosses +/-180
     "lineage": "Root_ID",                           # Stage 3
     "branch": "Global_ID",                          # Stage 3
     "age_min": "absolute_age_min",                  # Stage 3: minutes since the lineage began
