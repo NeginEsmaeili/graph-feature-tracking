@@ -71,6 +71,28 @@ def test_iou_of_exactly_0_5_makes_no_persistence_edge():
     assert edges([storm("p", range(0, 4), T0)], [storm("c", range(0, 2), T1)], np.ones(10)) == {}
 
 
+def test_iou_rounded_just_above_0_5_is_still_a_tie():
+    # Child = one of the parent's two cells, of equal area in exact arithmetic: IoU is 1/2, but
+    # the areas as rounded (1.1 + 2.2 and 3.3) give 0.5000000000000001. Not a persistence edge,
+    # on any machine.
+    w = np.array([1.1 + 2.2, 3.3, 1.0])
+    iou, _, _, _ = compute_matrices([storm("p", [0, 1], T0)], [storm("c", [0], T1)], w)
+    assert iou[0, 0] > 0.5 and iou[0, 0] - 0.5 < 1e-15
+    assert edges([storm("p", [0, 1], T0)], [storm("c", [0], T1)], w) == {}
+
+
+def test_iou_clearly_above_0_5_is_persistence():
+    e = edges([storm("p", [0, 1], T0)], [storm("c", [0], T1)], np.array([0.5 + 1e-6, 0.5, 1.0]))
+    assert e[("p", "c")]["type"] == "Varied in Size"
+
+
+def test_values_must_exceed_a_threshold_by_more_than_the_tolerance():
+    from gft.stage2 import TIE_TOLERANCE, above
+    assert not above(0.5000000000000001, 0.5) and not above(0.49999999999999994, 0.5)
+    assert not above(0.07 + TIE_TOLERANCE, 0.07) and above(0.07 + 2 * TIE_TOLERANCE, 0.07)
+    assert above(np.array([0.2, 0.2000001]), 0.2).tolist() == [False, True]
+
+
 def test_parent_into_two_children_is_a_split():
     e = edges([storm("p", range(0, 20), T0)],
               [storm("a", range(0, 10), T1, sid=1), storm("b", range(10, 20), T1, sid=2)], np.ones(20))
@@ -296,3 +318,18 @@ def test_worker_task_returns_its_edges_and_time_split():
     assert (res["chunk_start"], res["chunk_end"], res["n_pairs"]) == ("t0", "t1", 1)
     assert [(e["p_appid"], e["c_appid"]) for e in res["edges"]] == [("a", "b")]
     assert res["read_seconds"] >= 0 and res["compute_seconds"] >= 0
+
+
+def test_time_step_pairs_link_only_steps_one_step_apart():
+    from gft.stage2 import time_step_pairs
+    t = [T0 + timedelta(hours=h) for h in (0, 1, 2, 4, 5)] + [T0 + timedelta(hours=1)]   # 3 missing; 1 twice
+    pairs, gaps = time_step_pairs(t, timedelta(hours=1))
+    assert pairs == [("2005-07-18 12:00", "2005-07-18 13:00"), ("2005-07-18 13:00", "2005-07-18 14:00"),
+                     ("2005-07-18 16:00", "2005-07-18 17:00")]
+    assert gaps == [("2005-07-18 14:00", "2005-07-18 16:00")]
+
+
+def test_time_step_pairs_off_the_step_are_not_linked():
+    from gft.stage2 import time_step_pairs
+    pairs, gaps = time_step_pairs([T0, T0 + timedelta(minutes=30)], timedelta(hours=1))
+    assert pairs == [] and len(gaps) == 1

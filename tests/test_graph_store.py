@@ -161,6 +161,32 @@ def test_clearing_the_nodes_deletes_the_edges_too(store):
     assert store.read_nodes().empty and store.read_edges().empty
 
 
+def test_clearing_the_nodes_of_a_window_keeps_the_others(store):
+    filled(store).clear_nodes(start=T1, end=T1)           # c and d, and the edges into them
+    assert sorted(store.read_nodes()["node_id"]) == ["a", "b"] and store.read_edges().empty
+
+
+def test_clearing_the_edges_of_a_window(store):
+    filled(store).clear_edges(start=T0, end=T0)           # no edge has both nodes at T0: all kept
+    assert len(store.read_edges()) == 2
+    store.clear_edges(start=T0, end=T1)
+    assert store.read_edges().empty and len(store.read_nodes()) == 4
+
+
+def test_clear_window_logs_what_is_outside(store, caplog):
+    from gft.graph.store import clear_window
+    filled(store)
+    with caplog.at_level("INFO", logger="gft.graph.store"):
+        clear_window(store, "nodes", T1, T1, "window")
+    assert "Keeping 2 nodes outside the window" in caplog.text
+    assert sorted(store.read_nodes()["node_id"]) == ["a", "b"]
+    with caplog.at_level("INFO", logger="gft.graph.store"):
+        clear_window(store, "nodes", T1, T1, "all")
+    assert "also 2 outside the window" in caplog.text and store.read_nodes().empty
+    with pytest.raises(ValueError, match="clear_scope"):
+        clear_window(store, "nodes", T1, T1, "some")
+
+
 def test_reading_nodes_and_edges_by_filter(store):
     filled(store)
     gid, rid, _ = assign_lineage(store.read_graph())
@@ -342,3 +368,19 @@ def test_the_lineage_figure_reads_its_lineage_from_a_store(data_file):
     names = plotter.full_names(root)
     assert names["full_name"].tolist() == names["Global_ID"].tolist()
     plotter.close()
+
+
+def test_stage3_input_refuses_nodes_without_a_time():
+    nodes = nodes_from_records(NODES)
+    nodes.loc[1, "time"] = pd.NaT
+    with pytest.raises(ValueError, match="no valid time"):
+        graph_dict(nodes, edges_from_records(EDGES))
+
+
+def test_a_node_id_belongs_to_one_node_only(store):
+    store.prepare(1)                                        # Neo4j: creates the uniqueness constraint
+    filled(store)
+    twin = node("a", T1, 3, [30])                           # node_id "a" again, as another node
+    with pytest.raises(Exception):                          # ValueError; Neo4j: ConstraintError
+        store.write_nodes(nodes_from_records([twin]), batch_size=1)
+    assert sorted(store.read_nodes()["node_id"]) == ["a", "b", "c", "d"]

@@ -34,6 +34,12 @@ run_object_identification(start, end, store=ParquetSpec("graph"), met_path=..., 
 
 Stages 1 and 2 are independent across time steps and run in parallel; the lineage IDs of Stage 3 are assigned in time order, and its age step runs in parallel across lineages.
 
+A few rules hold in every stage:
+- **Thresholds are strict and exact ties fail.** On a grid, IoU and overlap often take exact values (one cell against two of the same area: IoU 1/2). A value must exceed its threshold by more than 1e-9 (`stage2.TIE_TOLERANCE`), so rounding in the last bit cannot decide an edge, and the graph is the same on every machine.
+- **Stage 2 links the time steps that have storms,** consecutive ones exactly `STEP` apart; it warns about any pair further apart (missing data) and does not link across it.
+- **Rebuilding a window.** Stages 1 and 2 replace their old output in the whole graph (`clear_scope="all"`, the default, with a warning if that deletes nodes or edges outside the window) or only within the window (`clear_scope="window"`). Stage 3 always labels the whole graph.
+- **`app_id` is unique:** Neo4j has a uniqueness constraint on it, and every store refuses a second node with the same `app_id`.
+
 ## Repository layout
 
 ```

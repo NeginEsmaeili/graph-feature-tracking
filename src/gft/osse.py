@@ -21,6 +21,7 @@ from the notebook; this module has no built-in scientific defaults.
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import time
 from time import perf_counter
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from gft.graph.store import GraphStore, StoreSpec
+
+logger = logging.getLogger(__name__)
 
 # File names inside the OSSE output folder.
 TRUTH_NODES_CSV = "truth_nodes_southwest.csv"
@@ -109,7 +112,10 @@ def read_region_storms(graph: GraphStore, *, start_time: str, end_time: str,
     truth_df = nodes.rename(columns=TRUTH_COLUMNS).reset_index(drop=True)
     truth_df["time"] = truth_df["time"].dt.strftime(TIME_FMT)
     for c in ("relative_age", "absolute_age_min"):
-        truth_df[c] = truth_df[c].astype(float).fillna(0.0)
+        truth_df[c] = truth_df[c].astype(float)      # missing stays missing (not 0: Stage 3 not run)
+        if truth_df[c].isna().any():
+            logger.warning(f"{int(truth_df[c].isna().sum())} of {len(truth_df)} storms have no {c} "
+                           "(run Stage 3 first).")
     return truth_df, n_edges
 
 
@@ -861,11 +867,20 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
         for r in results
     ]
 
-    summary_df = pd.DataFrame(summary_rows).sort_values(
+    runtime_df = pd.DataFrame(runtime_rows).sort_values(
         ["LTAN_min", "true_anomaly_deg"]
     )
+    runtime_df.to_csv(os.path.join(output_dir, RUNTIME_CSV), index=False)
 
-    runtime_df = pd.DataFrame(runtime_rows).sort_values(
+    # A failed design would leave a hole in every statistic: stop, with the errors (also in RUNTIME_CSV).
+    failed = runtime_df[runtime_df["status"] == "failed"]
+    if not failed.empty:
+        examples = "; ".join(f"LTAN {r.LTAN_label}, TA {r.true_anomaly_deg:g}: {r.error_message}"
+                             for r in failed.head(3).itertuples())
+        raise RuntimeError(f"{len(failed)} of {len(runtime_df)} designs failed (see {RUNTIME_CSV}), "
+                           f"e.g. {examples}")
+
+    summary_df = pd.DataFrame(summary_rows).sort_values(
         ["LTAN_min", "true_anomaly_deg"]
     )
 
@@ -873,7 +888,6 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
 
     summary_df.to_csv(os.path.join(output_dir, SUMMARY_CSV), index=False)
     stats_df.to_csv(os.path.join(output_dir, STATS_CSV), index=False)
-    runtime_df.to_csv(os.path.join(output_dir, RUNTIME_CSV), index=False)
 
     if save_detailed_tables:
         observed_nodes_parts = [

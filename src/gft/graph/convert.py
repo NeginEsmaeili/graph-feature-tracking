@@ -24,9 +24,15 @@ def graph_dict(nodes: pd.DataFrame, edges: pd.DataFrame) -> dict:
     """The graph as Stage 3 reads it (stage3.assign_lineage): time, cx, cy and cluster_id by
     node_id; parents (child -> [(parent, edge type)]); children (parent -> [child]); order
     (node_ids by time, then label, then node_id); n_nodes; n_edges. nodes needs node_id, time,
-    label, lon and lat; edges parent, child and type."""
+    label, lon and lat; edges parent, child and type. Raises if a node has no (valid) time:
+    the time order would be undefined."""
     ids = nodes["node_id"].tolist()
-    time_ = dict(zip(ids, pd.to_datetime(nodes["time"], utc=True).tolist()))
+    times = pd.to_datetime(nodes["time"], utc=True)
+    if times.isna().any():
+        bad = nodes.loc[times.isna().to_numpy(), "node_id"].head(5).tolist()
+        raise ValueError(f"{int(times.isna().sum())} node(s) have no valid time, e.g. {bad}; "
+                         "Stage 3 needs every node's time (rerun Stage 1).")
+    time_ = dict(zip(ids, times.tolist()))
     cx = dict(zip(ids, (None if pd.isna(v) else float(v) for v in nodes["lon"])))
     cy = dict(zip(ids, (None if pd.isna(v) else float(v) for v in nodes["lat"])))
     cluster_id = dict(zip(ids, (0 if pd.isna(v) else int(v) for v in nodes["label"])))

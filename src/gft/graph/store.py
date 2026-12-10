@@ -11,12 +11,13 @@ its own spec); the stages' parallel workers each open their own store from it.
 
 Every store keeps Neo4j's rules for writing, so all three hold the same graph:
   - write_nodes matches a node on (time, label): an existing node keeps its node_id, its other
-    Stage 1 columns are replaced;
+    Stage 1 columns are replaced; a node_id already used by another node is refused;
   - write_edges matches an edge on (parent, child) and replaces its columns; an edge whose
     parent or child is not in the graph is not written;
-  - clear_nodes deletes every node and every edge; clear_edges deletes every edge and the
-    lineage labels (lineage, branch; Stage 3 then removes the ages); clear_lineage removes the
-    lineage labels and ages.
+  - clear_nodes deletes every node and every edge (or, given a window, the nodes in it and their
+    edges); clear_edges deletes every edge (or the edges with both nodes in a window) and the
+    lineage labels (lineage, branch) of every node (Stage 3 then removes the ages);
+    clear_lineage removes the lineage labels and ages.
 """
 from __future__ import annotations
 
@@ -50,11 +51,13 @@ class GraphStore(Protocol):
     def prepare(self, stage: int) -> None:
         """Gets ready for a stage (1, 2 or 3): Neo4j creates the lookup indexes it needs."""
 
-    def clear_nodes(self) -> None:
-        """Deletes every node and every edge."""
+    def clear_nodes(self, start=None, end=None) -> None:
+        """Deletes every node and every edge; given start and end, only the nodes with time from
+        start to end (inclusive) and their edges."""
 
-    def clear_edges(self) -> None:
-        """Deletes every edge, and the lineage labels (lineage, branch) of every node."""
+    def clear_edges(self, start=None, end=None) -> None:
+        """Deletes every edge (given start and end, only the edges whose parent and child times
+        are both from start to end), and the lineage labels (lineage, branch) of every node."""
 
     def clear_lineage(self) -> None:
         """Removes the lineage labels and ages of every node; edges are kept."""
@@ -186,13 +189,24 @@ class MemoryStore:
     def prepare(self, stage: int) -> None:
         return None
 
-    def clear_nodes(self) -> None:
-        self._nodes = empty_nodes()
-        self._edges = empty_edges()
+    def clear_nodes(self, start=None, end=None) -> None:
+        if start is None and end is None:
+            self._nodes, self._edges = empty_nodes(), empty_edges()
+        else:
+            inside = _in_window(self._nodes["time"], start, end)
+            gone = set(self._nodes.loc[inside, "node_id"])
+            self._nodes = self._nodes[~inside].reset_index(drop=True)
+            self._edges = self._edges[~(self._edges["parent"].isin(gone) | self._edges["child"].isin(gone))
+                                      ].reset_index(drop=True)
         self._changed()
 
-    def clear_edges(self) -> None:
-        self._edges = empty_edges()
+    def clear_edges(self, start=None, end=None) -> None:
+        if start is None and end is None:
+            self._edges = empty_edges()
+        else:
+            e = self._edges
+            inside = _in_window(e["parent_time"], start, end) & _in_window(e["child_time"], start, end)
+            self._edges = e[~inside].reset_index(drop=True)
         self._nodes = self._nodes.assign(lineage=None, branch=None)
         self._changed()
 
@@ -204,7 +218,7 @@ class MemoryStore:
         new = _node_table(nodes[[c for c in STAGE1_COLUMNS if c in nodes.columns]])
         new = new.drop_duplicates(["time", "label"], keep="last")
         if self._nodes.empty:
-            self._nodes = new
+            merged = new
         else:
             old = self._nodes.set_index(["time", "label"])
             new = new.set_index(["time", "label"])
@@ -216,7 +230,12 @@ class MemoryStore:
                 stage1 = [c for c in new.columns if c in STAGE1_COLUMNS]
                 old.loc[both, stage1] = new.loc[both, stage1]
                 new = new.drop(both)
-            self._nodes = _node_table(pd.concat([old, new]).reset_index())
+            merged = _node_table(pd.concat([old, new]).reset_index())
+        ids = merged["node_id"].dropna()
+        if ids.duplicated().any():   # Neo4j: the uniqueness constraint on app_id
+            raise ValueError(f"node_id must be unique: {sorted(set(ids[ids.duplicated()]))[:5]} "
+                             "would belong to more than one node")
+        self._nodes = merged
         self._changed()
 
     def nodes_at(self, times: Sequence[str]) -> dict[str, list[dict]]:
@@ -425,7 +444,7 @@ class Neo4jSpec:
 
 
 # Indexes each stage needs (Neo4jClient.create_indexes)
-_STAGE_INDEXES = {1: ("Time",), 2: ("Time", "app_id"), 3: ("app_id", "Root_ID")}
+_STAGE_INDEXES = {1: ("Time", "app_id"), 2: ("Time", "app_id"), 3: ("app_id", "Root_ID")}
 
 
 class Neo4jStore:
@@ -443,11 +462,11 @@ class Neo4jStore:
     def prepare(self, stage: int) -> None:
         self.client.create_indexes(*_STAGE_INDEXES[stage])
 
-    def clear_nodes(self) -> None:
-        self.client.clear_stage1_nodes()
+    def clear_nodes(self, start=None, end=None) -> None:
+        self.client.clear_stage1_nodes(*_window_text(start, end))
 
-    def clear_edges(self) -> None:
-        self.client.clear_stage2_outputs()
+    def clear_edges(self, start=None, end=None) -> None:
+        self.client.clear_stage2_outputs(*_window_text(start, end))
 
     def clear_lineage(self) -> None:
         self.client.clear_stage3()
@@ -532,6 +551,50 @@ class Neo4jStore:
 # ==========================================================
 # HELPERS
 # ==========================================================
+
+CLEAR_SCOPES = ("all", "window")
+
+
+def clear_window(writer: GraphStore, kind: str, start, end, scope: str) -> None:
+    """Clears a stage's old output before it writes new: kind "nodes" (Stage 1: nodes and their
+    edges) or "edges" (Stage 2: edges and lineage labels). scope "all" clears the whole graph,
+    "window" only start to end; logs how many nodes / edges outside the window are deleted or
+    kept."""
+    if scope not in CLEAR_SCOPES:
+        raise ValueError(f"clear_scope must be one of {CLEAR_SCOPES}, not {scope!r}")
+    if kind == "nodes":
+        times = writer.read_nodes(columns=["time"])["time"]
+        n_outside = int((~_in_window(times, start, end)).sum())
+    else:
+        e = writer.read_edges()
+        n_outside = int((~(_in_window(e["parent_time"], start, end)
+                           & _in_window(e["child_time"], start, end))).sum())
+    window = f"{_timestamp(start):%Y-%m-%d %H:%M} to {_timestamp(end):%Y-%m-%d %H:%M}"
+    if scope == "all":
+        if n_outside:
+            logger.warning(f"Deleting all {kind}, also {n_outside:,} outside the window {window} "
+                           "(clear_scope='window' keeps them).")
+        getattr(writer, f"clear_{kind}")()
+    else:
+        if n_outside:
+            logger.info(f"Keeping {n_outside:,} {kind} outside the window {window}.")
+        getattr(writer, f"clear_{kind}")(start, end)
+
+
+def _in_window(times: pd.Series, start=None, end=None) -> pd.Series:
+    """times from start to end (inclusive; None: no bound)."""
+    keep = pd.Series(True, index=times.index)
+    if start is not None:
+        keep &= times >= _timestamp(start)
+    if end is not None:
+        keep &= times <= _timestamp(end)
+    return keep
+
+
+def _window_text(start=None, end=None) -> tuple[str | None, str | None]:
+    """start and end as Neo4j's time text (None stays None)."""
+    return tuple(None if t is None else _timestamp(t).strftime(TIME_FMT) for t in (start, end))
+
 
 def _timestamp(t) -> pd.Timestamp:
     """A time (text in TIME_FMT, datetime or Timestamp; naive means UTC) as a UTC Timestamp."""

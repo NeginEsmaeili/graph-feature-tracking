@@ -230,3 +230,33 @@ def test_tatc_gets_the_region_as_mask_and_only_swaths_over_it_are_kept(monkeypat
     assert len(calls) == 1 and calls[0].equals(box(0, 0, 10, 10))      # the region as a lon/lat box
     assert len(obs) == 1 and obs.geometry.iloc[0].equals(box(1, 1, 2, 2))
     assert obs["node_time_key"].tolist() == ["2005-07-18 12:00"]
+
+
+def test_missing_ages_stay_missing_in_the_truth_table(caplog):
+    from gft.graph import MemoryStore
+    from gft.osse import read_region_storms
+    nodes = pd.DataFrame({"node_id": ["a", "b"], "time": [T, T], "label": [1, 2], "lon": [0.5, 0.6],
+                          "lat": [0.5, 0.5], "lineage": ["1", "2"], "branch": ["1", "2"],
+                          "age_min": [0.0, None], "relative_age": [0.0, None]})
+    with caplog.at_level("WARNING", logger="gft.osse"):
+        truth, _ = read_region_storms(MemoryStore(nodes), start_time="2005-07-18 00:00",
+                                      end_time="2005-07-19 00:00", region=(0, 1, 0, 1))
+    assert truth["absolute_age_min"].isna().tolist() == [False, True]
+    assert "1 of 2 storms have no absolute_age_min" in caplog.text
+
+
+def test_a_failed_design_stops_the_sweep(tmp_path, monkeypatch):
+    from gft import osse
+    TRUTH.assign(Root_ID=TRUTH["Root_ID"]).to_csv(tmp_path / TRUTH_NODES_CSV, index=False)
+
+    def fail(*args, **kwargs):
+        raise ValueError("no orbit")
+
+    monkeypatch.setattr(osse, "compute_integrated_observation_swaths", fail)
+    with pytest.raises(RuntimeError, match="2 of 2 designs failed.*no orbit"):
+        osse.run_sampling_sweep(str(tmp_path), ltan_values=[0, 600], true_anomaly_values=[0], n_workers=1,
+                                region=(0, 10, 0, 10), altitude_m=7e5, swath_width_m=1e6,
+                                epoch=datetime(2005, 7, 18, tzinfo=timezone.utc), obs_sample_step_seconds=30,
+                                node_interval_hours=1, node_window_mode="forward", track_chunk_size=10,
+                                min_lineage_node_count=2, save_detailed_tables=False)
+    assert (tmp_path / osse.RUNTIME_CSV).exists()

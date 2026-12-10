@@ -27,6 +27,9 @@ INDEX_NAMES = {
     "app_id": "clusterraw_app_id",
     "Root_ID": "clusterraw_root",
 }
+# app_id is unique in the graph: a uniqueness constraint (with its own index) rather than a
+# plain index, so a second node with the same app_id is refused instead of written.
+UNIQUE_PROPERTIES = {"app_id": "clusterraw_app_id_unique"}
 
 
 def graph_database():
@@ -64,16 +67,23 @@ class Neo4jClient:
         self.driver.close()
 
     def create_indexes(self, *properties: str) -> None:
-        """Make sure a lookup index exists on each given ClusterRaw property.
+        """Make sure a lookup index exists on each given ClusterRaw property; app_id gets a
+        uniqueness constraint (UNIQUE_PROPERTIES), which replaces an earlier plain index on it.
 
         Each stage passes only the properties its own queries look nodes up by.
         IF NOT EXISTS makes re-creating an existing index a no-op. Indexes
-        change speed only, never results.
+        change speed only, never results; the constraint refuses a duplicate app_id.
         """
         with self.driver.session(database=self.database) as s:
             for prop in properties:
-                s.run(f"CREATE INDEX {INDEX_NAMES[prop]} IF NOT EXISTS FOR (c:ClusterRaw) ON (c.{prop})")
-            s.run("CALL db.awaitIndexes()")
+                if prop in UNIQUE_PROPERTIES:
+                    s.run(f"DROP INDEX {INDEX_NAMES[prop]} IF EXISTS").consume()
+                    s.run(f"CREATE CONSTRAINT {UNIQUE_PROPERTIES[prop]} IF NOT EXISTS "
+                          f"FOR (c:ClusterRaw) REQUIRE c.{prop} IS UNIQUE").consume()
+                else:
+                    s.run(f"CREATE INDEX {INDEX_NAMES[prop]} IF NOT EXISTS "
+                          f"FOR (c:ClusterRaw) ON (c.{prop})").consume()
+            s.run("CALL db.awaitIndexes()").consume()
         logger.info(f"✓ Indexes ready: {', '.join(properties)}")
 
     # ============================================================
@@ -109,25 +119,37 @@ class Neo4jClient:
             for i in range(0, len(nodes), batch_size):
                 session.execute_write(_run_write, query, rows=nodes[i:i + batch_size])
 
-    def clear_stage1_nodes(self) -> None:
-        """Deletes every ClusterRaw node, with its edges."""
-        query = "MATCH (c:ClusterRaw) DETACH DELETE c"
+    @staticmethod
+    def _window(var: str, start: str | None, end: str | None) -> str:
+        """A WHERE condition on {var}.Time from $t_start to $t_end (only the bounds given)."""
+        parts = ([f"{var}.Time >= $t_start"] if start is not None else []) + \
+                ([f"{var}.Time <= $t_end"] if end is not None else [])
+        return " AND ".join(parts)
+
+    def clear_stage1_nodes(self, start: str | None = None, end: str | None = None) -> None:
+        """Deletes every ClusterRaw node, with its edges; given start / end (text, TIME_FMT), only
+        the nodes with Time from start to end."""
+        where = self._window("c", start, end)
+        query = "MATCH (c:ClusterRaw)" + (f" WHERE {where}" if where else "") + " DETACH DELETE c"
         with self.driver.session(database=self.database) as session:
-            session.run(query)
-        logger.info("✓ Cleared existing ClusterRaw nodes from database.")
+            session.run(query, t_start=start, t_end=end).consume()
+        logger.info("✓ Cleared existing ClusterRaw nodes" + (" in the window." if where else " from database."))
 
     # ============================================================
     # STAGE 2 — temporal association
     # ============================================================
-    def clear_stage2_outputs(self) -> None:
+    def clear_stage2_outputs(self, start: str | None = None, end: str | None = None) -> None:
         """
-        Deletes the old Stage 2 edges and removes Global_ID and Root_ID from
+        Deletes the old Stage 2 edges (given start / end, text in TIME_FMT, only those whose
+        parent and child Time are both from start to end) and removes Global_ID and Root_ID from
         the nodes: once the edges are rebuilt, the old lineage labels may no
         longer match the graph. The ages (also Stage 3 outputs) are left;
         Stage 3 removes them with the labels before it writes new ones
         (clear_stage3, when clear_existing=True).
         """
-        q_edges = "MATCH ()-[r:EVOLVES_TO]->() DELETE r"
+        where = " AND ".join(w for w in (self._window("p", start, end), self._window("c", start, end)) if w)
+        q_edges = ("MATCH (p:ClusterRaw)-[r:EVOLVES_TO]->(c:ClusterRaw)" + (f" WHERE {where}" if where else "")
+                   + " DELETE r")
 
         q_labels = """
         MATCH (c:ClusterRaw)
@@ -136,8 +158,8 @@ class Neo4jClient:
         """
 
         with self.driver.session(database=self.database) as s:
-            s.run(q_edges)
-            s.run(q_labels)
+            s.run(q_edges, t_start=start, t_end=end).consume()
+            s.run(q_labels).consume()
 
         logger.info("✓ Cleared existing EVOLVES_TO relationships.")
         logger.info("✓ Removed stale Global_ID and Root_ID node properties.")

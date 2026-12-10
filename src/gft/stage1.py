@@ -33,7 +33,7 @@ from joblib import Parallel, delayed
 
 from gft.area import build_cell_area_weights
 from gft.graph.schema import TIME_FMT, nodes_from_records
-from gft.graph.store import resolve_store, using_store
+from gft.graph.store import clear_window, resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -202,13 +202,14 @@ def run_node_generation(start: datetime, end: datetime, n_jobs: int = 4, *, met_
 
 def run_object_identification(start: datetime, end: datetime, *, met_path: str, const_path: str,
                               lwtup_threshold: float, grid_size: float, n_jobs: int, batch_size: int,
-                              store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                              clear_scope: str = "all", store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
                               neo4j_user: str | None = None, neo4j_password: str | None = None,
                               database: str | None = None) -> dict[str, float]:
     """
     Stage 1 end to end: find the storm objects at every time step from start
     to end (naive times are UTC) and save them as the graph's nodes, replacing the
-    ones already there. Prints the total time and how it splits between
+    ones already there: all of them (clear_scope "all", with a warning if some are
+    outside the window) or those of the window ("window"). Prints the total time and how it splits between
     finding storms and the database work, and returns those times (seconds)
     as a dict. The graph is kept in `store` (gft.graph: a MemoryStore, a
     ParquetSpec, a Neo4jSpec), or else in the Neo4j database the neo4j_*
@@ -241,12 +242,13 @@ def run_object_identification(start: datetime, end: datetime, *, met_path: str, 
 
     with using_store(store) as writer:
         t0 = time.time()
-        # Time index first, so writing is fast even on a brand-new database
+        # Time index and the app_id uniqueness constraint first (Neo4j), so writing is fast even on a
+        # brand-new database and a duplicate app_id is refused
         writer.prepare(1)
 
-        # Start clean: deletes every node in the graph, with its edges
-        # (all of them, not only this window's)
-        writer.clear_nodes()
+        # Start clean: deletes the old nodes with their edges, every one (clear_scope "all") or
+        # those of this window ("window")
+        clear_window(writer, "nodes", start, end, clear_scope)
         t_db_setup = time.time() - t0
 
         # write the storm nodes (timed on its own; Experiment 3 times the computing without it)

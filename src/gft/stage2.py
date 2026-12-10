@@ -6,12 +6,13 @@ import time
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 from joblib import Parallel, delayed
 
 from gft.area import build_cell_area_weights
 from gft.geo_utils import compute_velocity_kph
 from gft.graph.schema import TIME_FMT, edges_from_records
-from gft.graph.store import open_store, resolve_store, using_store
+from gft.graph.store import clear_window, open_store, resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
@@ -19,6 +20,17 @@ if TYPE_CHECKING:
     from gft.graph.store import GraphStore, StoreSpec
 
 logger = logging.getLogger(__name__)
+
+# Values this close count as equal. On a grid, IoU and overlap often have exact values (one
+# cell against two of the same area: IoU 1/2), which the last bit of floating-point rounding
+# would otherwise push to either side of a threshold, differently on different machines. So a
+# value must exceed a threshold by more than this.
+TIE_TOLERANCE = 1e-9
+
+
+def above(values, threshold: float):
+    """values > threshold, by more than TIE_TOLERANCE (an exact tie is not above)."""
+    return values > threshold + TIE_TOLERANCE
 
 
 # -----------------------
@@ -132,6 +144,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
        "Merged" edge from each (an existing Split edge is kept).
     4. A split child that also receives overlap from another parent: its Split edge becomes
        "Split+Merged" and the other parents' edges are "Merged".
+    Every ">" is by more than TIE_TOLERANCE: a value tied with a threshold is not above it.
     nodes0 / nodes1: parent / child storm dicts as Neo4jClient.fetch returns them; t0_str /
     t1_str: the two times as text; weights_flat: cell areas (m^2). Returns edge records
     (make_edge_record).
@@ -170,7 +183,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
         bi = int(best_i[j])
         biou = float(best_iou[j])
 
-        if biou > iou_thresh:
+        if above(biou, iou_thresh):
             da = abs(c_area[j] - p_area[bi]) / p_area[bi] if p_area[bi] > 0 else 0.0
 
             v = compute_velocity_kph(
@@ -182,7 +195,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
                 c_cx[j]
             )
 
-            label = "Varied in Size" if da > size_thresh else "Unchanged"
+            label = "Varied in Size" if above(da, size_thresh) else "Unchanged"
 
             p_node = nodes0[bi]
             c_node = nodes1[j]
@@ -207,7 +220,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
     # One parent overlaps multiple children above threshold.
     # ------------------------------------------------------
     for i in range(n0):
-        kids = np.where(ov[i, :] > overlap_thresh)[0]
+        kids = np.where(above(ov[i, :], overlap_thresh))[0]
 
         if len(kids) > 1:
             for j in kids:
@@ -245,7 +258,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
     # One child receives overlap from multiple parents above threshold.
     # ------------------------------------------------------
     for j in range(n1):
-        parents = np.where(ov[:, j] > overlap_thresh)[0]
+        parents = np.where(above(ov[:, j], overlap_thresh))[0]
 
         if len(parents) > 1:
             for i in parents:
@@ -301,7 +314,7 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
         j = c_appid_to_j[c_appid]
 
         extra_parent_indices = [
-            ii for ii in np.where(ov[:, j] > overlap_thresh)[0]
+            ii for ii in np.where(above(ov[:, j], overlap_thresh))[0]
             if ii != i
         ]
 
@@ -314,6 +327,17 @@ def compute_edges(nodes0: list[dict], nodes1: list[dict], t0_str: str, t1_str: s
 # -----------------------
 # PAIR-CHUNK PROCESSING
 # -----------------------
+def time_step_pairs(times, step: timedelta) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The pairs of consecutive time steps (of `times`, distinct and sorted) that are exactly
+    `step` apart, as text (TIME_FMT), and the consecutive time steps that are not (left
+    unlinked: a gap in the data, a time step without any storm, or times off the step)."""
+    ordered = sorted({pd.Timestamp(t) for t in times})
+    pairs, gaps = [], []
+    for a, b in zip(ordered[:-1], ordered[1:]):
+        (pairs if b - a == step else gaps).append((a.strftime(TIME_FMT), b.strftime(TIME_FMT)))
+    return pairs, gaps
+
+
 def chunk_list(seq: list, chunk_size: int) -> list[list]:
     """Splits seq into consecutive pieces of chunk_size items (the last one may be shorter)."""
     return [seq[i:i + chunk_size] for i in range(0, len(seq), chunk_size)]
@@ -455,14 +479,17 @@ def process_pair_chunk_joblib(pair_chunk: list[tuple[str, str]], weights_flat: n
 def run_event_association(start: datetime, end: datetime, *, const_path: str, grid_size: float,
                           step: timedelta, iou_thresh: float, overlap_thresh: float, size_thresh: float,
                           n_jobs: int, pairs_per_task: int | None, edge_batch_size: int,
-                          store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                          clear_scope: str = "all", store: StoreSpec | GraphStore | None = None,
+                          neo4j_uri: str | None = None,
                           neo4j_user: str | None = None, neo4j_password: str | None = None,
                           database: str | None = None) -> dict[str, float]:
     """
     Stage 2 end to end: link every pair of consecutive time steps from start
-    to end with edges (EVOLVES_TO in Neo4j) labeled by transition type,
-    replacing the edges already there. Prints the total time and how it
-    splits between finding edges and the database work, and returns those
+    to end (those of the nodes, exactly `step` apart; others are left unlinked,
+    with a warning) with edges (EVOLVES_TO in Neo4j) labeled by transition type,
+    replacing the edges already there: all of them (clear_scope "all", with a warning if
+    some are outside the window) or those within the window ("window"). Prints the total
+    time and how it splits between finding edges and the database work, and returns those
     times (seconds) as a dict. With n_jobs > 1 the pairs are split into worker
     tasks of pairs_per_task pairs, or (None) into one task per worker
     (coarse); with one worker they are processed in order without tasks.
@@ -478,6 +505,7 @@ def run_event_association(start: datetime, end: datetime, *, const_path: str, gr
         const_path=const_path, grid_size=grid_size, step=step,
         iou_thresh=iou_thresh, overlap_thresh=overlap_thresh, size_thresh=size_thresh,
         n_jobs=n_jobs, pairs_per_task=pairs_per_task, edge_batch_size=edge_batch_size,
+        clear_scope=clear_scope,
     )
 
     elapsed = time.time() - start_time
@@ -501,7 +529,8 @@ def run_event_association(start: datetime, end: datetime, *, const_path: str, gr
 def _associate_and_write_edges(start: datetime, end: datetime, *, store: StoreSpec | GraphStore,
                                const_path: str, grid_size: float, step: timedelta, iou_thresh: float,
                                overlap_thresh: float, size_thresh: float, n_jobs: int,
-                               pairs_per_task: int | None, edge_batch_size: int) -> dict[str, float]:
+                               pairs_per_task: int | None, edge_batch_size: int,
+                               clear_scope: str = "all") -> dict[str, float]:
     """The Stage 2 work behind run_event_association (same arguments): creates the Time and node id
     indexes, clears old Stage 2 and stale Stage 3 outputs, finds the edges of every pair of
     consecutive time steps (one worker: in order, in this process; n_jobs > 1: in parallel
@@ -531,19 +560,16 @@ def _associate_and_write_edges(start: datetime, end: datetime, *, store: StoreSp
         t0 = time.time()
         writer.prepare(2)
 
-        # Clear previous Stage 2 and stale Stage 3 outputs.
-        writer.clear_edges()
+        # Clear previous Stage 2 edges (all, or the window's: clear_scope) and stale lineage labels.
+        clear_window(writer, "edges", start, end, clear_scope)
         timings["db_setup"] = time.time() - t0
 
-        # Build time strings.
-        times = []
-        t = start
-
-        while t <= end:
-            times.append(t.strftime(TIME_FMT))
-            t += step
-
-        pair_list = list(zip(times[:-1], times[1:]))
+        # The time steps with storms (Stage 1's nodes) from start to end; consecutive ones one
+        # step apart are linked.
+        pair_list, gaps = time_step_pairs(writer.read_nodes(start=start, end=end, columns=["time"])["time"], step)
+        if gaps:
+            logger.warning(f"{len(gaps)} pair(s) of consecutive time steps are not {step} apart and are not "
+                           f"linked (missing data, no storms, or times off the step), e.g. {gaps[:3]}")
 
         if not pair_list:
             logger.warning("No time-step pairs to process.")
