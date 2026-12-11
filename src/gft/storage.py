@@ -13,10 +13,15 @@ plot_storage_comparison()             bar chart of those sizes
 
 Database sizes are the store files in Neo4j Desktop's data folder (databases/<name>),
 indexes included. Node storage = nodes-only database - empty database (includes
-Stage 1's Time index); edge storage = full graph - nodes-only database, so
-everything Stages 2 and 3 add (edges, lineage IDs, ages, the app_id and Root_ID
-indexes) is counted under edges. Each stage's lookup index counts with the stage
+Stage 1's Time index and app_id uniqueness constraint); edge storage = full graph -
+nodes-only database, so everything Stages 2 and 3 add (edges, lineage IDs, ages, the
+Root_ID index) is counted under edges. Each stage's lookup index counts with the stage
 that creates it.
+
+On Linux (e.g. Neo4j in Docker), Neo4j preallocates its store files in large chunks,
+so they look bigger than their data; set db.store.files.preallocate=false (Docker:
+NEO4J_db_store_files_preallocate=false) before building the databases. macOS and
+Windows don't preallocate.
 
 All three databases must be fresh: built once into a newly created database. Deleting
 data from a Neo4j database, or writing the graph into it again, leaves unused space in
@@ -33,7 +38,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import xarray as xr
 
-from src.neo4j_client import Neo4jClient
+from gft.neo4j_client import Neo4jClient
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -147,7 +152,7 @@ def build_storage_comparison_databases(start: datetime, end: datetime, *, neo4j_
     protected_databases. Both databases are checkpointed so their store files on disk hold
     all of their data."""
     from neo4j import GraphDatabase
-    from src.stage1 import run_object_identification
+    from gft.stage1 import run_object_identification
 
     for name in (empty_db, nodes_db):
         if name in protected_databases:

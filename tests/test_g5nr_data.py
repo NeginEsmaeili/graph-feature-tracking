@@ -1,4 +1,4 @@
-"""G5NR input data (src/g5nr_data.py): file names and addresses follow NASA's pattern; the
+"""G5NR input data (src/gft/g5nr_data.py): file names and addresses follow NASA's pattern; the
 download copies every hourly file of the window, keeps files already there, cuts each file to
 what the pipeline uses (also with several threads at once) and rejects cut-off downloads;
 combining keeps LWTUP and PRECTOT between 66.5 S and 66.5 N, in time order, compressed. No
@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from src.g5nr_data import (combine_g5nr_files, download_g5nr_hours, hourly_file_name, hourly_file_url,
+from gft.g5nr_data import (combine_g5nr_files, download_g5nr_hours, hourly_file_name, hourly_file_url,
                            hourly_times)
 
 T = datetime(2005, 7, 18, 20, 30)
@@ -43,7 +43,7 @@ def test_download_copies_every_hour_and_keeps_files_already_there(tmp_path):
         server_path(tmp_path / "server", t).write_bytes(f"hour {t:%H:%M}".encode())
     url = (tmp_path / "server").as_uri()
     files = download_g5nr_hours(T, times[-1], str(tmp_path / "out"), subset=False, base_url=url)
-    assert [f.split("/")[-1] for f in files] == [hourly_file_name(t) for t in times]
+    assert [os.path.basename(f) for f in files] == [hourly_file_name(t) for t in times]
     assert open(files[4], "rb").read() == b"hour 00:30"
     (tmp_path / "out" / hourly_file_name(T)).write_bytes(b"kept")
     download_g5nr_hours(T, times[-1], str(tmp_path / "out"), subset=False, base_url=url)

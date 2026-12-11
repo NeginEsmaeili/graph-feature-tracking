@@ -1,4 +1,4 @@
-"""Stage 3 -- lineage assignment and ages (src/stage3.py).
+"""Stage 3 -- lineage assignment and ages (src/gft/stage3.py).
 
 Small made-up temporal graphs whose lineage labels follow from the rules:
 each storm with no parent starts a new lineage (Root_ID = Global_ID = next number, in
@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from src.stage3 import _root_int, assign_lineage, compute_ages_for_chunk, group_by_root, make_coarse_chunks
+from gft.stage3 import _root_int, assign_lineage, compute_ages_for_chunk, group_by_root, make_coarse_chunks
 
 T0 = datetime(2005, 7, 18, 20, 30)
 
@@ -178,7 +178,7 @@ def figure_2_part(keep):
 
 
 def test_labels_rebuilt_from_stored_root_ids_match_stage_3():
-    # How the full names are rebuilt from the graph (src/plotting.py, full_names): storm "h"
+    # How the full names are rebuilt from the graph (src/gft/plotting.py, full_names): storm "h"
     # and its ancestors only, lineage starts labelled by their stored Root_ID.
     full_gid, full_rid = labels(FIG2_NODES, FIG2_EDGES)
     keep = ["a", "b", "e", "c", "x", "h"]

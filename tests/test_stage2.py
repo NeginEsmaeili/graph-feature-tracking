@@ -1,4 +1,4 @@
-"""Stage 2 -- temporal association and edge labels (src/stage2.py).
+"""Stage 2 -- temporal association and edge labels (src/gft/stage2.py).
 
 Storms at two consecutive times are given as sets of grid-cell indices with known
 cell areas, so IoU and directional overlap can be worked out by hand:
@@ -17,8 +17,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
-import src.stage2
-from src.stage2 import (build_label_map, chunk_list, compute_edges, compute_edges_for_pair_chunk,
+import gft.stage2
+from gft.stage2 import (build_label_map, chunk_list, compute_edges, compute_edges_for_pair_chunk,
                         compute_matrices, make_edge_record, process_pair_chunk_joblib, split_into)
 
 T0 = datetime(2005, 7, 18, 12, 0)
@@ -69,6 +69,28 @@ def test_area_change_of_exactly_20_percent_is_unchanged():
 def test_iou_of_exactly_0_5_makes_no_persistence_edge():
     # Child = half of the parent: IoU = 0.5 (not > 0.5); one child only, so no split either.
     assert edges([storm("p", range(0, 4), T0)], [storm("c", range(0, 2), T1)], np.ones(10)) == {}
+
+
+def test_iou_rounded_just_above_0_5_is_still_a_tie():
+    # Child = one of the parent's two cells, of equal area in exact arithmetic: IoU is 1/2, but
+    # the areas as rounded (1.1 + 2.2 and 3.3) give 0.5000000000000001. Not a persistence edge,
+    # on any machine.
+    w = np.array([1.1 + 2.2, 3.3, 1.0])
+    iou, _, _, _ = compute_matrices([storm("p", [0, 1], T0)], [storm("c", [0], T1)], w)
+    assert iou[0, 0] > 0.5 and iou[0, 0] - 0.5 < 1e-15
+    assert edges([storm("p", [0, 1], T0)], [storm("c", [0], T1)], w) == {}
+
+
+def test_iou_clearly_above_0_5_is_persistence():
+    e = edges([storm("p", [0, 1], T0)], [storm("c", [0], T1)], np.array([0.5 + 1e-6, 0.5, 1.0]))
+    assert e[("p", "c")]["type"] == "Varied in Size"
+
+
+def test_values_must_exceed_a_threshold_by_more_than_the_tolerance():
+    from gft.stage2 import TIE_TOLERANCE, above
+    assert not above(0.5000000000000001, 0.5) and not above(0.49999999999999994, 0.5)
+    assert not above(0.07 + TIE_TOLERANCE, 0.07) and above(0.07 + 2 * TIE_TOLERANCE, 0.07)
+    assert above(np.array([0.2, 0.2000001]), 0.2).tolist() == [False, True]
 
 
 def test_parent_into_two_children_is_a_split():
@@ -238,7 +260,8 @@ def test_edge_record_fields():
 
 
 class FakeReader:
-    """Stands in for Neo4jClient: the storms of each time step, and the times that were read."""
+    """Stands in for a graph store that reads one time step at a time: the storms of each time
+    step, and the times that were read."""
     def __init__(self, frames):
         self.frames, self.reads = frames, []
 
@@ -246,8 +269,18 @@ class FakeReader:
         self.reads.append(t)
         return self.frames.get(t, [])
 
+    def open(self):          # a spec that opens as itself
+        return self
+
     def close(self):
         pass
+
+
+class FakeBatchReader(FakeReader):
+    """Stands in for a graph store that reads several time steps at once (nodes_at)."""
+    def nodes_at(self, times):
+        self.reads.append(tuple(times))
+        return {t: self.frames.get(t, []) for t in times}
 
 
 FRAMES = {"t0": [storm("a", range(0, 10), T0)], "t1": [storm("b", range(1, 11), T1)],
@@ -263,10 +296,40 @@ def test_pair_chunk_reads_each_time_step_once_and_joins_the_pairs():
     assert out == expected and [(e["p_appid"], e["c_appid"]) for e in out] == [("a", "b"), ("b", "c")]
 
 
-def test_worker_task_returns_its_edges_and_time_split(monkeypatch):
-    monkeypatch.setattr(src.stage2, "Neo4jClient", lambda *args: FakeReader(FRAMES))
-    res = process_pair_chunk_joblib([("t0", "t1")], np.ones(20), neo4j_uri="x", neo4j_user="x",
-                                    neo4j_password="x", database="x", **RULES)
+def test_pair_chunk_reads_time_steps_in_batches():
+    w = np.ones(20)
+    pairs = [("t0", "t1"), ("t1", "t2")]
+    expected = compute_edges_for_pair_chunk(pairs, FakeReader(FRAMES), w, **RULES)
+    reader = FakeBatchReader(FRAMES)
+    assert compute_edges_for_pair_chunk(pairs, reader, w, **RULES) == expected
+    assert reader.reads == [("t0", "t1", "t2")]                  # one read for the whole chunk
+    reader = FakeBatchReader(FRAMES)
+    assert compute_edges_for_pair_chunk(pairs, reader, w, read_batch=2, **RULES) == expected
+    assert reader.reads == [("t0", "t1"), ("t2",)]
+
+
+def test_worker_task_needs_a_store_or_the_neo4j_settings():
+    with pytest.raises(ValueError, match="missing"):
+        process_pair_chunk_joblib([("t0", "t1")], np.ones(20), neo4j_uri="x", **RULES)
+
+
+def test_worker_task_returns_its_edges_and_time_split():
+    res = process_pair_chunk_joblib([("t0", "t1")], np.ones(20), store=FakeReader(FRAMES), **RULES)
     assert (res["chunk_start"], res["chunk_end"], res["n_pairs"]) == ("t0", "t1", 1)
     assert [(e["p_appid"], e["c_appid"]) for e in res["edges"]] == [("a", "b")]
     assert res["read_seconds"] >= 0 and res["compute_seconds"] >= 0
+
+
+def test_time_step_pairs_link_only_steps_one_step_apart():
+    from gft.stage2 import time_step_pairs
+    t = [T0 + timedelta(hours=h) for h in (0, 1, 2, 4, 5)] + [T0 + timedelta(hours=1)]   # 3 missing; 1 twice
+    pairs, gaps = time_step_pairs(t, timedelta(hours=1))
+    assert pairs == [("2005-07-18 12:00", "2005-07-18 13:00"), ("2005-07-18 13:00", "2005-07-18 14:00"),
+                     ("2005-07-18 16:00", "2005-07-18 17:00")]
+    assert gaps == [("2005-07-18 14:00", "2005-07-18 16:00")]
+
+
+def test_time_step_pairs_off_the_step_are_not_linked():
+    from gft.stage2 import time_step_pairs
+    pairs, gaps = time_step_pairs([T0, T0 + timedelta(minutes=30)], timedelta(hours=1))
+    assert pairs == [] and len(gaps) == 1

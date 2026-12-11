@@ -21,10 +21,12 @@ import time
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
-from src.geo_utils import haversine_km
+from gft.geo_utils import haversine_km
 
 if TYPE_CHECKING:
     import pandas as pd
+
+    from gft.graph.store import GraphStore, StoreSpec
 
 logger = logging.getLogger(__name__)
 
@@ -108,21 +110,23 @@ def assign_lineage(
         return shortened[name]
 
     # Split suffix: children ordered by distance from the parent; ties by longitude, then latitude.
+    # Each parent's order is computed once (its children and their centroids do not change).
+    suffix_position = {}     # parent -> {child: position in the order (its first, if listed twice)}
+
     def split_suffix(parent_pid, child_cid):
-        kids = children.get(parent_pid, [])
-        pcx, pcy = cx.get(parent_pid), cy.get(parent_pid)
-        def dist(k):
-            kcx, kcy = cx.get(k), cy.get(k)
-            if None in (pcx, pcy, kcx, kcy):
-                return float("inf")
-            return haversine_km(pcy, pcx, kcy, kcx)
-        def sort_key(k):
-            kcx, kcy = cx.get(k), cy.get(k)
-            if None in (pcx, pcy, kcx, kcy):
-                return (float("inf"), float("inf"), float("inf"))
-            return (dist(k), kcx, kcy)
-        kids_sorted = sorted(kids, key=sort_key)
-        idx = next((i for i, k in enumerate(kids_sorted) if k == child_cid), None)
+        if parent_pid not in suffix_position:
+            kids = children.get(parent_pid, [])
+            pcx, pcy = cx.get(parent_pid), cy.get(parent_pid)
+            def sort_key(k):
+                kcx, kcy = cx.get(k), cy.get(k)
+                if None in (pcx, pcy, kcx, kcy):
+                    return (float("inf"), float("inf"), float("inf"))
+                return (haversine_km(pcy, pcx, kcy, kcx), kcx, kcy)
+            position = {}
+            for i, k in enumerate(sorted(kids, key=sort_key)):
+                position.setdefault(k, i)
+            suffix_position[parent_pid] = position
+        idx = suffix_position[parent_pid].get(child_cid)
         if idx is None:
             return "A"
         return chr(65 + idx) if idx < 26 else f"_{idx + 1}"
@@ -287,30 +291,36 @@ def fmt(sec: float) -> str:
     h = int(sec // 3600); m = int((sec % 3600) // 60); s = sec % 60
     return f"{h}h {m}m {s:.2f}s"
 
-def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: str, database: str,
-                           n_jobs: int, batch_size: int,
-                           clear_existing: bool) -> dict[str, float]:
+def run_lineage_assignment(*, n_jobs: int, batch_size: int, clear_existing: bool,
+                           store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                           neo4j_user: str | None = None, neo4j_password: str | None = None,
+                           database: str | None = None) -> dict[str, float]:
     """
     Stage 3 end to end: read the whole graph once, assign lineages (3A,
     serial) and ages (3B: in this process with one worker, coarse-grained
-    parallel with n_jobs > 1), write both onto the ClusterRaw nodes, and
-    print a summary. Stage 2 edges are not changed.
+    parallel with n_jobs > 1), write both onto the nodes in one pass, and
+    print a summary. Stage 2 edges are not changed. The graph is in `store`
+    (gft.graph), or else in the Neo4j database the neo4j_* settings and
+    `database` name.
     Global_IDs longer than GLOBAL_ID_MAX_LENGTH are saved shortened (see
     assign_lineage); the full names can be rebuilt from the graph
-    (src/plotting.py: LineagePlotterEnhanced.full_names; the lineage figure lists
+    (src/gft/plotting.py: LineagePlotterEnhanced.full_names; the lineage figure lists
     them below it). Returns the time (seconds) of each part as a dict.
     """
     from joblib import Parallel, delayed
 
-    from src.neo4j_client import Neo4jClient
+    from gft.graph.schema import lineage_table
+    from gft.graph.store import open_store, resolve_store
 
     t_all = time.time()
-    neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
+    spec = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                         neo4j_password=neo4j_password, database=database)
+    neo = open_store(spec)
     t0 = time.time()
-    neo.create_indexes("app_id", "Root_ID")
+    neo.prepare(3)
 
     if clear_existing:
-        neo.clear_stage3()
+        neo.clear_lineage()
         logger.info("✓ Cleared previous Stage 3 properties (edges preserved).")
     t_db_setup = time.time() - t0
 
@@ -332,11 +342,6 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
         logger.info(f"[3A] {n_short:,} storms have a Global_ID longer than {GLOBAL_ID_MAX_LENGTH:,} "
               f"characters: saved shortened (first {SHORT_NAME_KEEP} characters + ...[n])")
 
-    t0 = time.time()
-    neo.write_labels(gid, rid, batch_size=batch_size)
-    t_db_labels = time.time() - t0
-    logger.info(f"[3A] labels written to Neo4j in {t_db_labels:.2f}s")
-
     # ---- Stage 3B: one worker in this process, or coarse parallel chunks ----
     payloads = group_by_root(graph, rid)
     if n_jobs is None or n_jobs <= 1:
@@ -355,19 +360,22 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
     t_3b = time.time() - t0
     logger.info(f"[3B] ages computed in {t_3b:.2f}s")
 
+    # ---- labels and ages, written in one pass ----
     t0 = time.time()
-    neo.write_ages(age_results, batch_size=batch_size)
-    t_db_ages = time.time() - t0
-    logger.info(f"[3B] ages written to Neo4j in {t_db_ages:.2f}s")
+    neo.write_lineage(lineage_table(gid, rid, age_results), batch_size=batch_size)
+    neo.flush()
+    t_db_write = time.time() - t0
+    logger.info(f"[write] labels and ages written in {t_db_write:.2f}s")
 
     # ---- verification summary ----
     t0 = time.time()
-    labeled, edge_types, aged = neo.stage3_summary()
+    labeled, edge_types, aged = neo.summary()
     t_db_checks = time.time() - t0
 
-    neo.close()
+    if neo is not spec:
+        neo.close()
 
-    t_db = t_db_setup + t_db_read + t_db_labels + t_db_ages + t_db_checks
+    t_db = t_db_setup + t_db_read + t_db_write + t_db_checks
     total = time.time() - t_all
 
     logger.info("=" * 55)
@@ -385,5 +393,4 @@ def run_lineage_assignment(*, neo4j_uri: str, neo4j_user: str, neo4j_password: s
     logger.info("=" * 55)
 
     return {"total": total, "db_setup": t_db_setup, "db_read": t_db_read, "compute_3a": t_3a,
-            "db_write_labels": t_db_labels, "compute_3b": t_3b, "db_write_ages": t_db_ages,
-            "db_checks": t_db_checks}
+            "compute_3b": t_3b, "db_write": t_db_write, "db_checks": t_db_checks}

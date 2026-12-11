@@ -5,8 +5,8 @@ for several numbers of workers and three ways of splitting the work:
   - fine-grained chunking:   one unit (time step / time-step pair / lineage) per task
   - medium-grained chunking: fixed-size chunks of units, scheduled dynamically
   - coarse-grained chunking: one chunk per worker
-The work being timed is the pipeline's own code (src/stage1.py,
-src/stage2.py, src/stage3.py). In Stages 1 and 2 the benchmark workers
+The work being timed is the pipeline's own code (src/gft/stage1.py,
+src/gft/stage2.py, src/gft/stage3.py). In Stages 1 and 2 the benchmark workers
 only count the results instead of sending them back to the main process;
 in Stage 3 the ages are sent back, as in the pipeline. The whole-stage
 test (run_whole_stage_scaling_experiment) times each full stage, database
@@ -30,11 +30,11 @@ import pandas as pd
 import xarray as xr
 from joblib import Parallel, delayed
 
-from src.area import build_cell_area_weights
-from src.neo4j_client import Neo4jClient, TIME_FMT
-from src.stage1 import process_frame_chunk, run_object_identification
-from src.stage2 import chunk_list, compute_edges_for_pair_chunk, run_event_association
-from src.stage3 import assign_lineage, group_by_root, compute_ages_for_chunk, run_lineage_assignment
+from gft.area import build_cell_area_weights
+from gft.neo4j_client import Neo4jClient, TIME_FMT
+from gft.stage1 import process_frame_chunk, run_object_identification
+from gft.stage2 import chunk_list, compute_edges_for_pair_chunk, run_event_association
+from gft.stage3 import assign_lineage, group_by_root, compute_ages_for_chunk, run_lineage_assignment
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
@@ -85,15 +85,14 @@ def get_times_to_process(start: datetime, end: datetime, met_path: str) -> list[
 
 
 def count_clusters_in_time_chunk(times_chunk: list[datetime], return_full_records: bool = False, *,
-                                 met_path: str, lwtup_threshold: float, const_area: np.ndarray,
-                                 grid_size: float) -> dict:
+                                 met_path: str, lwtup_threshold: float, const_area: np.ndarray) -> dict:
     """
     Benchmark worker: runs the pipeline's Stage 1 worker (process_frame_chunk
-    in src/stage1.py) on one chunk of time steps, but returns only the number
+    in src/gft/stage1.py) on one chunk of time steps, but returns only the number
     of clusters found (the records themselves only if return_full_records),
     so the timing excludes sending results back.
     """
-    records = process_frame_chunk(list(times_chunk), met_path, lwtup_threshold, const_area, grid_size)
+    records = process_frame_chunk(list(times_chunk), met_path, lwtup_threshold, const_area)
 
     return {
         "n_time_steps": len(times_chunk),
@@ -123,7 +122,7 @@ def make_time_chunks(times_to_process: list[datetime], n_jobs: int, method: str,
 
 
 def run_stage1_compute_only(start: datetime, end: datetime, n_jobs: int, method: str, *, met_path: str,
-                            lwtup_threshold: float, const_area: np.ndarray, grid_size: float,
+                            lwtup_threshold: float, const_area: np.ndarray,
                             medium_time_steps_per_task: int, return_full_records: bool) -> dict:
     """One timed run of Stage 1's computation (reading the data file and finding storms; no Neo4j)
     with n_jobs workers and one chunking method. Returns runtime_sec, throughput_steps_per_sec,
@@ -141,7 +140,7 @@ def run_stage1_compute_only(start: datetime, end: datetime, n_jobs: int, method:
     chunk_sizes = [len(chunk) for chunk in chunks]
 
     worker_settings = dict(
-        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area, grid_size=grid_size,
+        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area,
     )
 
     start_time = time.perf_counter()
@@ -205,7 +204,7 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
     print(f"CONST_AREA computed analytically: {const_area.shape}")
 
     run_settings = dict(
-        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area, grid_size=grid_size,
+        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area,
         medium_time_steps_per_task=medium_time_steps_per_task, return_full_records=return_full_records,
     )
 
@@ -564,7 +563,7 @@ def count_edges_in_pair_chunk(pair_chunk: list[tuple[str, str]], weights_flat: n
                               iou_thresh: float, overlap_thresh: float, size_thresh: float) -> dict:
     """
     Benchmark worker: same work as the pipeline's Stage 2 worker
-    (process_pair_chunk_joblib in src/stage2.py) -- reads each time step's
+    (process_pair_chunk_joblib in src/gft/stage2.py) -- reads each time step's
     nodes from Neo4j and computes the edges -- but returns only the number
     of edges, so the timing excludes sending edges back and writing them.
     """
@@ -1296,7 +1295,7 @@ PARALLEL_PART = {"Stage 1": "find_storms", "Stage 2": "find_edges", "Stage 3": "
 DATABASE_PARTS = {
     "Stage 1": ["db_setup", "db_write"],
     "Stage 2": ["db_setup", "db_write"],
-    "Stage 3": ["db_setup", "db_read", "db_write_labels", "db_write_ages", "db_checks"],
+    "Stage 3": ["db_setup", "db_read", "db_write", "db_checks"],
 }
 
 

@@ -2,10 +2,12 @@
 
 Demonstration of the GFT graph (paper Figures 3 and 4). The storm objects of a
 region, with their Stage 3 lineage IDs and ages, are exported from the graph.
-For each satellite design (LTAN x true anomaly), TAT-C draws the instrument
-swath over every graph-node time interval; a storm object counts as observed
-when its centroid lies inside a swath of its own interval. Needs TAT-C 3.5 or
-later, which computes the swath on the WGS-84 ellipsoid (no projection setting).
+For each satellite design (LTAN x true anomaly), TAT-C 3.9
+(tatc.analysis.collect_feature_observations) samples the satellite's rectangular
+footprint every OBS_SAMPLE_STEP_SECONDS over each storm's polygon while the storm
+exists (its node's interval, centered on G5NR's hourly time stamps); a storm counts
+as observed when more than MIN_VIEWED_FRACTION of its polygon is viewed. Footprints
+are computed on the WGS-84 ellipsoid.
 
 scripts/OSSE.ipynb runs the steps in this order; each saves its result in one
 output folder:
@@ -21,6 +23,7 @@ from the notebook; this module has no built-in scientific defaults.
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import time
 from time import perf_counter
@@ -33,15 +36,21 @@ import pandas as pd
 from joblib import Parallel, delayed
 from matplotlib.path import Path
 from matplotlib.transforms import Affine2D
-from shapely.geometry import box
+import shapely
 from tatc import utils
-from tatc.analysis import compute_ground_track
-from tatc.schemas import Instrument, Satellite, SunSynchronousOrbit
+from tatc.analysis import collect_feature_observations
+from tatc.schemas import PointedInstrument, Satellite, SunSynchronousOrbit
+from tatc.utils import split_polygon
 
-from src.neo4j_client import Neo4jClient, TIME_FMT
+from gft.graph.schema import TIME_FMT
+from gft.graph.store import resolve_store, using_store
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from gft.graph.store import GraphStore, StoreSpec
+
+logger = logging.getLogger(__name__)
 
 # File names inside the OSSE output folder.
 TRUTH_NODES_CSV = "truth_nodes_southwest.csv"
@@ -54,9 +63,9 @@ FIG3_PNG = "temporal_lineage_age_density_all_shifted_linear.png"
 FIG4_PNG = "expected_node_observability_by_ltan_mean_sem_colorful.png"
 FIG4_PDF = "expected_node_observability_by_ltan_mean_sem_colorful.pdf"
 
-# Coordinates of every geometry here: longitude/latitude. TAT-C (3.5 or later) computes each
-# swath footprint on the WGS-84 ellipsoid and returns it in these coordinates, and the region and
-# the storm centroids are given in them, so no map projection is involved.
+# Coordinates of every geometry here: longitude/latitude. TAT-C computes each footprint on the
+# WGS-84 ellipsoid and returns it in these coordinates, and the region and the storm polygons are
+# given in them, so no map projection is involved.
 GEO_CRS = "EPSG:4326"
 
 
@@ -84,31 +93,64 @@ def ltan_minutes_to_time_obj(ltan_minutes: int) -> time:
 # STEP 1: EXPORT STORMS FROM THE GRAPH
 # ==========================================================
 
-def export_truth_storms(output_dir: str, *, neo4j_uri: str, neo4j_user: str, neo4j_password: str,
-                        database: str, start_time: str, end_time: str,
-                        region: tuple[float, float, float, float], min_lineage_node_count: int) -> pd.DataFrame:
+# The storm columns of the truth table (TRUTH_NODES_CSV): graph node column -> name in the table
+TRUTH_COLUMNS = {
+    "node_id": "app_id", "time": "time", "label": "cluster_id", "lon": "lon", "lat": "lat",
+    "lineage": "Root_ID", "branch": "Global_ID", "n_cells": "number_of_cells", "area_m2": "area",
+    "mean_PRECTOT": "Average_Precipitation", "max_PRECTOT": "Max_Precipitation",
+    "integral_PRECTOT": "Total_Weighted_Precipitation", "relative_age": "relative_age",
+    "age_min": "absolute_age_min",
+}
+
+
+def read_region_storms(graph: GraphStore, *, start_time: str, end_time: str,
+                       region: tuple[float, float, float, float],
+                       grid: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[pd.DataFrame, int]:
+    """The storms whose centroid is inside region (lon_min, lon_max, lat_min, lat_max) with time
+    from start_time to end_time (inclusive), as the truth table (TRUTH_COLUMNS, time as text,
+    ordered by time and label), and the number of edges with both storms among them. Given the
+    grid (its latitudes and longitudes, read_grid), also each storm's polygon (`geometry`, WKT;
+    storm_polygons)."""
+    columns = list(TRUTH_COLUMNS) + (["cells"] if grid is not None else [])
+    nodes = graph.read_nodes(start=start_time, end=end_time, bbox=region, columns=columns)
+    nodes = nodes.sort_values(["time", "label"], kind="stable")
+    ids = nodes["node_id"].tolist()
+    n_edges = len(graph.read_edges(parents=ids, children=ids)) if ids else 0
+    truth_df = nodes[list(TRUTH_COLUMNS)].rename(columns=TRUTH_COLUMNS).reset_index(drop=True)
+    if grid is not None:
+        polygons = storm_polygons(nodes["cells"], nodes["lon"].to_numpy(), *grid)
+        truth_df["geometry"] = shapely.to_wkt(polygons, rounding_precision=-1)
+    truth_df["time"] = truth_df["time"].dt.strftime(TIME_FMT)
+    for c in ("relative_age", "absolute_age_min"):
+        truth_df[c] = truth_df[c].astype(float)      # missing stays missing (not 0: Stage 3 not run)
+        if truth_df[c].isna().any():
+            logger.warning(f"{int(truth_df[c].isna().sum())} of {len(truth_df)} storms have no {c} "
+                           "(run Stage 3 first).")
+    return truth_df, n_edges
+
+
+def export_truth_storms(output_dir: str, *, start_time: str, end_time: str,
+                        region: tuple[float, float, float, float], min_lineage_node_count: int,
+                        grid_path: str, store: StoreSpec | GraphStore | None = None, neo4j_uri: str | None = None,
+                        neo4j_user: str | None = None, neo4j_password: str | None = None,
+                        database: str | None = None) -> pd.DataFrame:
     """Reads the storm objects of the region (lon_min, lon_max, lat_min, lat_max) between
-    start_time and end_time from Neo4j, with lineage IDs and ages, and saves to output_dir:
+    start_time and end_time from the graph (`store`, or else the Neo4j database of the neo4j_*
+    settings), with lineage IDs, ages and polygons (of their cells, on the grid of the data
+    file grid_path), and saves to output_dir:
     TRUTH_NODES_CSV (the storms), TRUTH_LINEAGES_CSV (lifetime and size of every lineage) and
     TRUTH_LINEAGES_LONG_CSV (lineages with at least min_lineage_node_count storms). Prints the
-    subset numbers the paper reports (see truth_subset_summary). Read-only on the database."""
+    subset numbers the paper reports (see truth_subset_summary). Read-only on the graph."""
     truth_start = perf_counter()
-    lon_min, lon_max, lat_min, lat_max = region
-    box_params = dict(
-        start_time=start_time, end_time=end_time,
-        lon_min=lon_min, lon_max=lon_max, lat_min=lat_min, lat_max=lat_max,
-    )
-
-    neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_password, database)
-    try:
-        truth_df = neo.read_region_nodes(**box_params)
-        n_edges = neo.count_region_edges(**box_params)
-    finally:
-        neo.close()
+    spec = resolve_store(store, neo4j_uri=neo4j_uri, neo4j_user=neo4j_user,
+                         neo4j_password=neo4j_password, database=database)
+    with using_store(spec) as graph:
+        truth_df, n_edges = read_region_storms(graph, start_time=start_time, end_time=end_time, region=region,
+                                               grid=read_grid(grid_path))
 
     if truth_df.empty:
         raise RuntimeError(
-            "No truth nodes were returned. Check database name, time window, and region bounds."
+            "No truth nodes were returned. Check the graph store, time window, and region bounds."
         )
 
     truth_df["time_dt"] = pd.to_datetime(truth_df["time"], format=TIME_FMT, utc=True)
@@ -192,28 +234,77 @@ def load_truth_storms(output_dir: str) -> pd.DataFrame:
 
 
 # ==========================================================
+# STORM POLYGONS
+# ==========================================================
+
+def read_grid(grid_path: str) -> tuple[np.ndarray, np.ndarray]:
+    """The latitudes and longitudes (cell centers, degrees) of the grid of a data file: the grid
+    whose flat cell indices (row * number of longitudes + column) the nodes' cells are."""
+    import xarray as xr  # pylint: disable=import-outside-toplevel
+
+    with xr.open_dataset(grid_path) as ds:
+        return ds["lat"].to_numpy().astype(float), ds["lon"].to_numpy().astype(float)
+
+
+def _cell_edges(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The lower and upper edge of each cell of a monotonic coordinate: halfway between
+    neighboring centers, half a spacing beyond the outer ones (as TAT-C's find_features)."""
+    order = np.argsort(centers, kind="stable")
+    c = centers[order]
+    middle = (c[1:] + c[:-1]) / 2
+    edges = np.concatenate([[c[0] - (c[1] - c[0]) / 2], middle, [c[-1] + (c[-1] - c[-2]) / 2]])
+    lower, upper = np.empty_like(centers), np.empty_like(centers)
+    lower[order], upper[order] = edges[:-1], edges[1:]
+    return lower, upper
+
+
+def storm_polygons(cells: pd.Series | list, reference_lon: np.ndarray, lat: np.ndarray,
+                   lon: np.ndarray) -> np.ndarray:
+    """The polygon of each storm: the union of its cells (flat indices on the lat x lon grid),
+    each bounded by the edges halfway between cell centers (latitudes within the poles), as
+    TAT-C's find_features draws features. Longitudes are unwrapped near the storm's
+    reference longitude (its centroid) and the polygon is split at the antimeridian."""
+    lat_lo, lat_hi = (np.clip(e, -90, 90) for e in _cell_edges(lat))
+    lon_lo, lon_hi = _cell_edges(lon)
+    nlon = len(lon)
+    polygons = []
+    for flat, ref in zip(cells, reference_lon):
+        flat = np.asarray(flat, dtype=np.int64)
+        rows, cols = flat // nlon, flat % nlon
+        center = (lon_lo[cols] + lon_hi[cols]) / 2
+        shift = (center - ref + 180) % 360 - 180 + ref - center      # move each cell next to ref
+        boxes = shapely.box(lon_lo[cols] + shift, lat_lo[rows], lon_hi[cols] + shift, lat_hi[rows])
+        polygons.append(split_polygon(shapely.union_all(boxes)))
+    return np.array(polygons, dtype=object)
+
+
+# ==========================================================
 # SATELLITE HELPERS
 # ==========================================================
 
 def create_single_sso_satellite(ltan_minutes: int, true_anomaly_deg: float, *, altitude_m: float,
-                                swath_width_m: float, epoch: datetime) -> tuple[Satellite, Instrument]:
+                                swath_width_m: float, epoch: datetime,
+                                obs_sample_step_seconds: float) -> tuple[Satellite, PointedInstrument]:
     """One sun-synchronous satellite (ascending node at the LTAN, starting at true_anomaly_deg at
-    epoch) carrying one instrument whose field of regard gives a swath of swath_width_m at
-    altitude_m (TAT-C objects). Returns (satellite, instrument)."""
-    instrument = Instrument(
-        name=f"Swath_{swath_width_m / 1000:.0f}_km",
-        field_of_regard=utils.swath_width_to_field_of_regard(
-            altitude_m,
-            swath_width_m
-        )
-    )
-
+    epoch) carrying one rectangular instrument: swath_width_m across track at altitude_m, and
+    along track the distance the ground track advances in obs_sample_step_seconds
+    (tatc.utils.compute_along_track_field_of_view), so the footprints of consecutive samples
+    tile the swath. Returns (satellite, instrument)."""
     orbit = SunSynchronousOrbit(
-        altitude=altitude_m,
+        mean_altitude=altitude_m,
         equator_crossing_time=ltan_minutes_to_time_obj(ltan_minutes),
         equator_crossing_ascending=True,
         true_anomaly=float(true_anomaly_deg),
         epoch=epoch
+    )
+    cross_track = utils.swath_width_to_field_of_view(altitude_m, swath_width_m)
+    instrument = PointedInstrument(
+        name=f"Swath_{swath_width_m / 1000:.0f}_km",
+        field_of_regard=cross_track,
+        cross_track_field_of_view=cross_track,
+        along_track_field_of_view=utils.compute_along_track_field_of_view(
+            altitude_m, obs_sample_step_seconds, orbit.get_inclination()),
+        is_rectangular=True,
     )
 
     satellite = Satellite(
@@ -231,7 +322,8 @@ def create_single_sso_satellite(ltan_minutes: int, true_anomaly_deg: float, *, a
 def get_node_interval(node_time: datetime | pd.Timestamp, *, node_interval_hours: float,
                       node_window_mode: str) -> tuple[pd.Timestamp, pd.Timestamp]:
     """Time interval a graph node stands for: "forward" = [node_time, node_time + interval),
-    "centered" = [node_time - interval/2, node_time + interval/2)."""
+    "centered" = [node_time - interval/2, node_time + interval/2) (as for G5NR's hourly means,
+    centered on their time stamps)."""
     node_time = pd.Timestamp(node_time)
 
     if node_time.tzinfo is None:
@@ -253,187 +345,53 @@ def get_node_interval(node_time: datetime | pd.Timestamp, *, node_interval_hours
     return start, end
 
 
-def build_sample_times_for_node_interval(node_time: datetime | pd.Timestamp, *, node_interval_hours: float,
-                                         node_window_mode: str, obs_sample_step_seconds: float) -> pd.DatetimeIndex:
-    """The times at which the satellite position is sampled for one graph node: every
-    obs_sample_step_seconds from the start of the node's interval (get_node_interval) up to,
-    not including, its end."""
-    start, end = get_node_interval(
-        node_time,
-        node_interval_hours=node_interval_hours,
-        node_window_mode=node_window_mode
-    )
-    sample_times = []
-    current = start
+def build_sample_times(node_times: pd.Series, *, node_interval_hours: float, node_window_mode: str,
+                       obs_sample_step_seconds: float) -> pd.DatetimeIndex:
+    """The times at which the satellite is sampled: every obs_sample_step_seconds from the start
+    of each node's interval (get_node_interval) up to, not including, its end; each time once."""
     step = pd.Timedelta(seconds=obs_sample_step_seconds)
-
-    while current < end:
-        sample_times.append(current)
-        current += step
-
-    return pd.DatetimeIndex(sample_times)
-
-
-def compute_integrated_observation_swaths(
-    ltan_minutes: int,
-    true_anomaly_deg: float,
-    node_times: pd.Series,
-    *,
-    region: tuple[float, float, float, float],
-    altitude_m: float,
-    swath_width_m: float,
-    epoch: datetime,
-    obs_sample_step_seconds: float,
-    node_interval_hours: float,
-    node_window_mode: str,
-    track_chunk_size: int
-) -> tuple[gpd.GeoDataFrame, float]:
-    """
-    For one LTAN + true anomaly design:
-      - Generate the satellite's swath geometry with TAT-C (3.5 or later: footprints computed
-        on the WGS-84 ellipsoid and returned in longitude/latitude, EPSG:4326). The region
-        (lon_min, lon_max, lat_min, lat_max) is passed to TAT-C as mask: TAT-C skips the times
-        when the satellite cannot see it and clips the swaths to it (the same storms are
-        observed as without the mask, about 7 times faster with TAT-C 3.5.1)
-      - Keep only swaths intersecting the region
-      - Assign each swath geometry to graph-node time interval
-    """
-    t0 = perf_counter()
-    lon_min, lon_max, lat_min, lat_max = region
-
-    satellite, _ = create_single_sso_satellite(
-        ltan_minutes=ltan_minutes,
-        true_anomaly_deg=true_anomaly_deg,
-        altitude_m=altitude_m,
-        swath_width_m=swath_width_m,
-        epoch=epoch
-    )
-
-    unique_node_times = (
-        pd.to_datetime(pd.Series(node_times), utc=True)
-        .drop_duplicates()
-        .sort_values()
-    )
-
-    region_gdf = gpd.GeoDataFrame(
-        geometry=[box(lon_min, lat_min, lon_max, lat_max)],
-        crs=GEO_CRS
-    )
-
-    region_geom = region_gdf.geometry.iloc[0]
-    all_parts = []
-
-    for node_time in unique_node_times:
-        node_time = pd.Timestamp(node_time)
-        node_time_key = node_time.strftime(TIME_FMT)
-
-        sample_times = build_sample_times_for_node_interval(
-            node_time,
-            node_interval_hours=node_interval_hours,
-            node_window_mode=node_window_mode,
-            obs_sample_step_seconds=obs_sample_step_seconds
-        )
-        if len(sample_times) == 0:
-            continue
-
-        interval_parts = []
-
-        for j in range(0, len(sample_times), track_chunk_size):
-            chunk_times = sample_times[j:j + track_chunk_size]
-
-            # The satellite's single instrument (instrument_index 0); TAT-C works out the
-            # footprint on the ellipsoid itself, so no projection is given. With the region
-            # as mask, TAT-C only computes the footprints near it.
-            part = compute_ground_track(satellite, chunk_times, mask=region_geom)
-
-            if part is None or len(part) == 0:
-                continue
-
-            part = gpd.GeoDataFrame(part, geometry="geometry")
-
-            if part.crs is None:
-                part = part.set_crs(GEO_CRS)
-            else:
-                part = part.to_crs(GEO_CRS)
-
-            part["time_dt"] = pd.to_datetime(part["time"], utc=True)
-            part["node_time_key"] = node_time_key
-            part["true_anomaly_deg"] = float(true_anomaly_deg)
-            part["LTAN_min"] = int(ltan_minutes)
-            part["LTAN_label"] = format_ltan_minutes(ltan_minutes)
-
-            part = part[part.geometry.intersects(region_geom)].copy()
-
-            if not part.empty:
-                interval_parts.append(part)
-
-        if interval_parts:
-            all_parts.append(pd.concat(interval_parts, ignore_index=True))
-
-    if not all_parts:
-        obs_gdf = gpd.GeoDataFrame(
-            columns=[
-                "time",
-                "time_dt",
-                "node_time_key",
-                "true_anomaly_deg",
-                "LTAN_min",
-                "LTAN_label",
-                "geometry"
-            ],
-            geometry="geometry",
-            crs=GEO_CRS
-        )
-    else:
-        obs_gdf = pd.concat(all_parts, ignore_index=True)
-        obs_gdf = gpd.GeoDataFrame(obs_gdf, geometry="geometry", crs=GEO_CRS)
-
-    elapsed = perf_counter() - t0
-    return obs_gdf, elapsed
+    parts = []
+    for node_time in pd.to_datetime(pd.Series(node_times), utc=True).drop_duplicates():
+        start, end = get_node_interval(node_time, node_interval_hours=node_interval_hours,
+                                       node_window_mode=node_window_mode)
+        parts.append(pd.date_range(start, end, freq=step, inclusive="left"))
+    if not parts:
+        return pd.DatetimeIndex([], tz="UTC")
+    return parts[0].append(parts[1:]).unique().sort_values()
 
 
 # ==========================================================
 # OBSERVABILITY LOGIC
 # ==========================================================
 
-def make_truth_geodataframe(truth_df: pd.DataFrame) -> gpd.GeoDataFrame:
-    """The storms as points at their centroids (lon, lat; EPSG:4326)."""
-    return gpd.GeoDataFrame(
-        truth_df.copy(),
-        geometry=gpd.points_from_xy(truth_df["lon"], truth_df["lat"]),
-        crs="EPSG:4326"
-    )
+def make_truth_geodataframe(truth_df: pd.DataFrame, *, node_interval_hours: float,
+                            node_window_mode: str) -> gpd.GeoDataFrame:
+    """The storms as TAT-C features: their polygons (the `geometry` WKT of the truth table;
+    EPSG:4326), each existing over its node's interval (`start`, `end`; get_node_interval)."""
+    gdf = gpd.GeoDataFrame(truth_df.copy(), geometry=gpd.GeoSeries.from_wkt(truth_df["geometry"]),
+                           crs=GEO_CRS)
+    intervals = [get_node_interval(t, node_interval_hours=node_interval_hours,
+                                   node_window_mode=node_window_mode) for t in gdf["time_dt"]]
+    gdf["start"] = pd.DatetimeIndex([a for a, _ in intervals])
+    gdf["end"] = pd.DatetimeIndex([b for _, b in intervals])
+    return gdf
 
 
-def observed_nodes_for_design(truth_gdf: gpd.GeoDataFrame, obs_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """The storms whose centroid lies in (or on the edge of) a swath drawn for the storm's own
-    graph-node time (truth time_key == swath node_time_key). obs_gdf: the swaths of one design
-    (compute_integrated_observation_swaths)."""
-    if obs_gdf.empty:
-        return truth_gdf.iloc[0:0].copy()
-
-    truth_projected = truth_gdf.to_crs(obs_gdf.crs)
-
-    observed_app_ids = set()
-    obs_groups = {k: v for k, v in obs_gdf.groupby("node_time_key")}
-
-    for time_key, nodes_t in truth_projected.groupby("time_key"):
-        swaths_t = obs_groups.get(time_key)
-
-        if swaths_t is None or swaths_t.empty:
-            continue
-
-        joined = gpd.sjoin(
-            nodes_t,
-            swaths_t[["geometry"]],
-            how="inner",
-            predicate="intersects"
-        )
-
-        if not joined.empty:
-            observed_app_ids.update(joined["app_id"].unique().tolist())
-
-    return truth_gdf[truth_gdf["app_id"].isin(observed_app_ids)].copy()
+def observe_storms(truth_gdf: gpd.GeoDataFrame, satellite: Satellite, times: pd.DatetimeIndex, *,
+                   min_viewed_fraction: float) -> pd.DataFrame:
+    """The storms one satellite observes (tatc.analysis.collect_feature_observations: the
+    footprints at `times` over each storm while it exists): the truth rows whose viewed fraction
+    of the polygon exceeds min_viewed_fraction, with the observation's time
+    (`observation_time`, of the footprint that covers most of the storm), `viewed_fraction` and
+    `viewed_area` (m^2)."""
+    features = truth_gdf.reset_index(drop=True)
+    observations = collect_feature_observations(features, satellite, list(times.to_pydatetime()))
+    observations = observations[observations["viewed_fraction"] > min_viewed_fraction]
+    observed = features.loc[observations["feature"].to_numpy()].copy()
+    observed["observation_time"] = observations["time"].to_numpy()
+    observed["viewed_fraction"] = observations["viewed_fraction"].to_numpy()
+    observed["viewed_area"] = observations["viewed_area"].to_numpy()
+    return pd.DataFrame(observed.drop(columns="geometry")).reset_index(drop=True)
 
 
 # ==========================================================
@@ -669,22 +627,22 @@ def compute_stats_by_ltan(summary_df: pd.DataFrame) -> pd.DataFrame:
 # ==========================================================
 
 def run_one_design(ltan_minutes: int, true_anomaly_deg: float, truth_df: pd.DataFrame,
-                   truth_gdf: gpd.GeoDataFrame, **swath_settings) -> dict:
-    """One satellite design. swath_settings are the keyword settings of
-    compute_integrated_observation_swaths (region, orbit, swath, sampling)."""
+                   truth_gdf: gpd.GeoDataFrame, sample_times: pd.DatetimeIndex, *, altitude_m: float,
+                   swath_width_m: float, epoch: datetime, obs_sample_step_seconds: float,
+                   min_viewed_fraction: float) -> dict:
+    """One satellite design: the storms it observes (observe_storms) at sample_times, its
+    result row, its observed storms and lineages, and its run time. A failure is returned as
+    a "failed" runtime row with the error (run_sampling_sweep then raises)."""
     design_start = perf_counter()
 
     try:
-        obs_gdf, swath_elapsed = compute_integrated_observation_swaths(
-            ltan_minutes=ltan_minutes,
-            true_anomaly_deg=true_anomaly_deg,
-            node_times=truth_df["time_dt"],
-            **swath_settings
+        satellite, _ = create_single_sso_satellite(
+            ltan_minutes, true_anomaly_deg, altitude_m=altitude_m, swath_width_m=swath_width_m,
+            epoch=epoch, obs_sample_step_seconds=obs_sample_step_seconds,
         )
-
-        match_start = perf_counter()
-        observed_df = observed_nodes_for_design(truth_gdf, obs_gdf)
-        match_elapsed = perf_counter() - match_start
+        observe_start = perf_counter()
+        observed_df = observe_storms(truth_gdf, satellite, sample_times, min_viewed_fraction=min_viewed_fraction)
+        observe_elapsed = perf_counter() - observe_start
 
         summary_row = summarize_design(
             ltan_minutes=ltan_minutes,
@@ -712,10 +670,8 @@ def run_one_design(ltan_minutes: int, true_anomaly_deg: float, truth_df: pd.Data
             "LTAN_min": int(ltan_minutes),
             "LTAN_label": format_ltan_minutes(ltan_minutes),
             "true_anomaly_deg": float(true_anomaly_deg),
-            "swath_generation_seconds": float(swath_elapsed),
-            "node_matching_seconds": float(match_elapsed),
+            "observation_seconds": float(observe_elapsed),
             "total_design_seconds": float(design_elapsed),
-            "integrated_swaths_intersecting_region": int(len(obs_gdf)),
             "observed_nodes": int(observed_df["app_id"].nunique()),
             "observed_lineages": int(observed_df["Root_ID"].nunique()),
             "status": "success",
@@ -737,21 +693,19 @@ def run_one_design(ltan_minutes: int, true_anomaly_deg: float, truth_df: pd.Data
             "observed_lineages_df": observed_lineages_df,
         }
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         design_elapsed = perf_counter() - design_start
 
         runtime_row = {
             "LTAN_min": int(ltan_minutes),
             "LTAN_label": format_ltan_minutes(ltan_minutes),
             "true_anomaly_deg": float(true_anomaly_deg),
-            "swath_generation_seconds": np.nan,
-            "node_matching_seconds": np.nan,
+            "observation_seconds": np.nan,
             "total_design_seconds": float(design_elapsed),
-            "integrated_swaths_intersecting_region": np.nan,
             "observed_nodes": np.nan,
             "observed_lineages": np.nan,
             "status": "failed",
-            "error_message": str(e),
+            "error_message": f"{type(e).__name__}: {e}",
         }
 
         print(
@@ -772,34 +726,32 @@ def run_one_design(ltan_minutes: int, true_anomaly_deg: float, truth_df: pd.Data
 # ==========================================================
 
 def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_values: list[float],
-                       n_workers: int, region: tuple[float, float, float, float], altitude_m: float,
-                       swath_width_m: float, epoch: datetime,
+                       n_workers: int, altitude_m: float, swath_width_m: float, epoch: datetime,
                        obs_sample_step_seconds: float, node_interval_hours: float, node_window_mode: str,
-                       track_chunk_size: int, min_lineage_node_count: int,
+                       min_viewed_fraction: float, min_lineage_node_count: int,
                        save_detailed_tables: bool) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Runs every LTAN x true-anomaly design on the storms saved by Step 1 and saves
-    SUMMARY_CSV, STATS_CSV and RUNTIME_CSV in output_dir. With save_detailed_tables,
-    also saves the four observed-storm and observed-lineage tables of every design
-    (long-lived = at least min_lineage_node_count nodes)."""
+    SUMMARY_CSV, STATS_CSV and RUNTIME_CSV in output_dir. A storm is observed when the swath
+    covers more than min_viewed_fraction of its polygon during its node's interval
+    (node_interval_hours, node_window_mode: "centered" or "forward"), sampled every
+    obs_sample_step_seconds. With save_detailed_tables, also saves the four observed-storm and
+    observed-lineage tables of every design (long-lived = at least min_lineage_node_count
+    nodes). Raises if any design fails (after saving RUNTIME_CSV with the errors)."""
     total_start = perf_counter()
-
-    swath_settings = dict(
-        region=region,
-        altitude_m=altitude_m,
-        swath_width_m=swath_width_m,
-        epoch=epoch,
-        obs_sample_step_seconds=obs_sample_step_seconds,
-        node_interval_hours=node_interval_hours,
-        node_window_mode=node_window_mode,
-        track_chunk_size=track_chunk_size,
-    )
 
     truth_df = load_truth_storms(output_dir)
     print(f"Storms from {os.path.join(output_dir, TRUTH_NODES_CSV)}:")
     print(f"  true nodes    = {truth_df['app_id'].nunique()}")
     print(f"  true lineages = {truth_df['Root_ID'].nunique()}")
 
-    truth_gdf = make_truth_geodataframe(truth_df)
+    truth_gdf = make_truth_geodataframe(truth_df, node_interval_hours=node_interval_hours,
+                                        node_window_mode=node_window_mode)
+    sample_times = build_sample_times(truth_df["time_dt"], node_interval_hours=node_interval_hours,
+                                      node_window_mode=node_window_mode,
+                                      obs_sample_step_seconds=obs_sample_step_seconds)
+    design_settings = dict(altitude_m=altitude_m, swath_width_m=swath_width_m, epoch=epoch,
+                           obs_sample_step_seconds=obs_sample_step_seconds,
+                           min_viewed_fraction=min_viewed_fraction)
 
     design_grid = [
         (ltan_min, ta)
@@ -812,6 +764,7 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
     print(f"  LTAN count             = {len(ltan_values)}")
     print(f"  True anomaly samples   = {true_anomaly_values}")
     print(f"  Total designs          = {len(design_grid)}")
+    print(f"  Sample times           = {len(sample_times)} ({node_window_mode} node intervals)")
     print(f"  Parallel workers       = {n_workers}")
     print()
 
@@ -821,7 +774,8 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
             ta,
             truth_df,
             truth_gdf,
-            **swath_settings
+            sample_times,
+            **design_settings
         )
         for ltan_min, ta in design_grid
     )
@@ -837,11 +791,20 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
         for r in results
     ]
 
-    summary_df = pd.DataFrame(summary_rows).sort_values(
+    runtime_df = pd.DataFrame(runtime_rows).sort_values(
         ["LTAN_min", "true_anomaly_deg"]
     )
+    runtime_df.to_csv(os.path.join(output_dir, RUNTIME_CSV), index=False)
 
-    runtime_df = pd.DataFrame(runtime_rows).sort_values(
+    # A failed design would leave a hole in every statistic: stop, with the errors (also in RUNTIME_CSV).
+    failed = runtime_df[runtime_df["status"] == "failed"]
+    if not failed.empty:
+        examples = "; ".join(f"LTAN {r.LTAN_label}, TA {r.true_anomaly_deg:g}: {r.error_message}"
+                             for r in failed.head(3).itertuples())
+        raise RuntimeError(f"{len(failed)} of {len(runtime_df)} designs failed (see {RUNTIME_CSV}), "
+                           f"e.g. {examples}")
+
+    summary_df = pd.DataFrame(summary_rows).sort_values(
         ["LTAN_min", "true_anomaly_deg"]
     )
 
@@ -849,7 +812,6 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
 
     summary_df.to_csv(os.path.join(output_dir, SUMMARY_CSV), index=False)
     stats_df.to_csv(os.path.join(output_dir, STATS_CSV), index=False)
-    runtime_df.to_csv(os.path.join(output_dir, RUNTIME_CSV), index=False)
 
     if save_detailed_tables:
         observed_nodes_parts = [
@@ -911,8 +873,7 @@ def run_sampling_sweep(output_dir: str, *, ltan_values: list[int], true_anomaly_
     successful = runtime_df[runtime_df["status"] == "success"]
     if not successful.empty:
         print(f"  {successful['total_design_seconds'].mean():.2f} s")
-        print(f"  swath generation mean = {successful['swath_generation_seconds'].mean():.2f} s")
-        print(f"  node matching mean    = {successful['node_matching_seconds'].mean():.4f} s")
+        print(f"  observation mean      = {successful['observation_seconds'].mean():.2f} s")
     print()
     print(f"Outputs saved to: {output_dir}")
 
