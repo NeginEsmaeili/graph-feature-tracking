@@ -156,4 +156,4 @@ Its full reference, and the DOI of the archived code, will be added here once th
 
 ## License
 
-**TODO:** license.
+This code is licensed under the BSD 3-Clause License; see [`LICENSE`](LICENSE). Copyright (c) 2026, Arizona State University.

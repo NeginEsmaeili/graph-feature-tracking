@@ -9,6 +9,7 @@ authors:
     given-names: "Paul T."
     orcid: "https://orcid.org/0000-0001-8986-4806"
 version: "0.1.0"
+license: "BSD-3-Clause"
 repository-code: "https://github.com/NeginEsmaeili/graph-feature-tracking"
 abstract: "A reusable graph-based framework for representing and tracking evolving geophysical features over time: feature instances, their temporal associations and their lineages (including splits and merges) are stored as a property graph in Neo4j. Demonstrated on convective storm clusters in a three-month GEOS-5 Nature Run subset, with a sampling observing system simulation experiment (OSSE)."
 keywords:
