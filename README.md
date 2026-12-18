@@ -28,7 +28,7 @@ run_object_identification(start, end, store=ParquetSpec("graph"), met_path=..., 
 
 | Stage | Does | Writes to Neo4j | Code |
 |---|---|---|---|
-| 1 — Object identification | finds cold-cloud storm objects at every time step with TAT-C's `find_features`: cells with LWTUP < σ·(220 K)⁴, grouped by 8-neighbour connectivity (including across the ±180° antimeridian), each cell weighted by its exact spherical area | `ClusterRaw` nodes with time, cells, area-weighted centroid, bounding box (of the cells' edges), area, precipitation (area-weighted mean, maximum, and the total: sum of precipitation × area) | `src/gft/stage1.py` |
+| 1 — Object identification | finds cold-cloud storm objects at every time step: cells with LWTUP < σ·(220 K)⁴, grouped by 8-neighbour connectivity (including across the ±180° antimeridian on a grid around the globe), each cell weighted by its exact spherical area | `ClusterRaw` nodes with time, cells, area-weighted centroid, bounding box (of the cells' edges), area, precipitation (area-weighted mean, maximum, and the total: sum of precipitation × area) | `src/gft/stage1.py` |
 | 2 — Event association | links storms at consecutive time steps by area-weighted IoU (> 0.50: persistence) and directional overlap (> 0.07 into or from several storms: split / merge / split+merge) | `EVOLVES_TO` edges with type, IoU, overlap, relative area change, velocity | `src/gft/stage2.py` |
 | 3 — Lineage assignment | assigns `Root_ID` (lineage) and `Global_ID` (branch) in time order, then each storm's absolute and relative age in its lineage | lineage IDs and ages on the nodes | `src/gft/stage3.py` |
 
@@ -136,7 +136,7 @@ Open the notebooks in `scripts/` with the environment above as kernel and run th
 | # | Notebook | Reads | Writes | Time* | Gives (paper) |
 |---|---|---|---|---|---|
 | 0 | `GFT Data Download.ipynb` (once) | NASA's G5NR server | the input data file in `data/` | about a day, mostly downloading | the input data |
-| 1 | `GFT Stable pipeline Final.ipynb`: Configuration, Stage 1, Stage 2, Stage 3 | data files | the graph in `NEO4J_DB` | ~1 min (25 + 11 + 26 s with Neo4j, before Stage 1 used TAT-C's `find_features`; 23 + 5 + 3 s with the Parquet store on another machine) | the graph |
+| 1 | `GFT Stable pipeline Final.ipynb`: Configuration, Stage 1, Stage 2, Stage 3 | data files | the graph in `NEO4J_DB` | ~1 min (25 + 11 + 26 s with Neo4j; 23 + 5 + 3 s with the Parquet store on another machine) | the graph |
 | — | Set `NEO4J_EXPERIMENTS_DB` to the database built in step 1 (and `NEO4J_DB` to a scratch database). For Experiment 1, step 1 must build into a newly created database, and nothing may write into it afterwards (see the Experiment 1 note) | | | | |
 | 2 | `GFT Lineage Figure.ipynb` | reference graph | lineage figure in `GFT_FIGURES_DIR` | seconds | Figure 2 |
 | 3 | `GFT Reference Check.ipynb` (optional) | data files, reference graph | rebuilds `NEO4J_DB` | ~2 min | IDENTICAL / differences |
@@ -159,13 +159,13 @@ Notes:
 pytest
 ```
 
-181 unit tests, about 30 seconds, no Neo4j, data files or network needed. Fifteen more run the graph-store tests on Neo4j when a scratch database is named (`GFT_TEST_NEO4J_URI`, `GFT_TEST_NEO4J_USER`, `GFT_TEST_NEO4J_PASSWORD`, `GFT_TEST_NEO4J_DB`; the tests clear it): `pytest -m neo4j`. They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels; Stages 1–3 run on a small made-up data file build the same graph in memory and in Parquet files, in one process and on two workers. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/gft/settings.py`.
+192 unit tests, about 30 seconds, no Neo4j, data files or network needed. Fifteen more run the graph-store tests on Neo4j when a scratch database is named (`GFT_TEST_NEO4J_URI`, `GFT_TEST_NEO4J_USER`, `GFT_TEST_NEO4J_PASSWORD`, `GFT_TEST_NEO4J_DB`; the tests clear it): `pytest -m neo4j`. They use small made-up inputs whose correct answers follow from the rules above, for example: two cold cells touching only at a corner form one storm; an overlap of exactly 0.07 creates no edge; a copy of Figure 2's split / merge / split+merge pattern gets the expected lineage labels; Stages 1–3 run on a small made-up data file build the same graph in memory and in Parquet files, in one process and on two workers. `tests/test_notebook_settings.py` also checks that every notebook takes its window, thresholds and workers from `src/gft/settings.py`.
 
 Parts that need Neo4j or the data (database queries, whole stage runs) are checked by `GFT Reference Check.ipynb`, which rebuilds the whole graph and compares every node, edge and property with the reference graph.
 
 ## Current results
 
-The committed outputs and the pipeline, Lineage Figure and OSSE notebooks come from a rerun with TAT-C 3.9.2 and the bug fixes listed above (TAT-C's `find_features` in Stage 1, IoU ties fail, polygons in the OSSE, centered node hours). It was made with the Parquet store; the same graph built in Neo4j (2026.03.1 Enterprise, in Docker) is IDENTICAL to it, and the Reference Check rebuilds it IDENTICAL. Its main numbers, with the earlier run (the manuscript's) in brackets:
+The committed outputs and the pipeline, Lineage Figure and OSSE notebooks come from a rerun with TAT-C 3.9.2 and the bug fixes listed above (area-weighted Stage 1 centroids and precipitation, the precipitation total as the sum of precipitation × area, bounding boxes at the cells' edges, IoU ties fail, polygons in the OSSE, centered node hours). It was made with the Parquet store; the same graph built in Neo4j (2026.03.1 Enterprise, in Docker) is IDENTICAL to it, and the Reference Check rebuilds it IDENTICAL. Its main numbers, with the earlier run (the manuscript's) in brackets:
 
 - **Whole graph:** 257,574 storm objects (unchanged), 95,957 edges (99,515), 167,574 lineages (164,016); Unchanged 41,745 (41,949), Varied in Size 24,725 (28,079), Split, Merged and Split+Merged unchanged; 1,090 storms cross the antimeridian (651).
 - **Lineage sizes (Section 4.6):** mean 1.54 nodes per lineage (1.57), mean out-degree 0.37 (0.39); single-node lineages 131,638, 78.56% (126,608, 77.19%); 2–5 nodes 32,521, 19.41% (33,883, 20.66%); 6 or more 3,415, 2.04% (3,525, 2.15%); largest lineage 287 nodes (287).
@@ -197,7 +197,7 @@ If you use this code, please cite it; GitHub's "Cite this repository" button giv
 
 > Esmaeili, N., and Grogan, P. T. *An Adaptable Graph Framework for Feature Identification and Tracking: Applications to Storm Cluster Evolution.* In preparation.
 
-Its full reference, and the DOI of the archived code, will be added here once the paper is published and the code is released. Stage 1 and the sampling OSSE use TAT-C (version 3.9.2, https://doi.org/10.5281/zenodo.24947823); the G5NR input data are NASA GMAO's (see *Data*).
+Its full reference, and the DOI of the archived code, will be added here once the paper is published and the code is released. The sampling OSSE uses TAT-C (version 3.9.2, https://doi.org/10.5281/zenodo.24947823); the G5NR input data are NASA GMAO's (see *Data*).
 
 ## License
 

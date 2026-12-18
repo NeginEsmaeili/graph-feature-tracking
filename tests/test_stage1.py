@@ -1,4 +1,4 @@
-"""Stage 1 -- storm-object identification (src/gft/stage1.py, on tatc.preprocess.find_features).
+"""Stage 1 -- storm-object identification (src/gft/stage1.py).
 
 Small made-up grids whose correct answer follows from the identification rules:
 a cell is cold when LWTUP < sigma * T^4 with T = 220 K; cold cells sharing an edge
@@ -13,13 +13,14 @@ import numpy as np
 import pytest
 import xarray as xr
 from shapely import wkt
-from shapely.geometry import MultiPolygon, box
 
-from gft.stage1 import bbox_wkt, process_frame, process_frame_chunk, run_node_generation
+from gft.stage1 import (build_bbox_wkt, crosses_antimeridian, merge_antimeridian_labels, process_frame,
+                        process_frame_chunk, run_node_generation)
 
 THRESHOLD = 5.67037e-8 * 220 ** 4      # sigma * T^4, T = 220 K (about 132.83 W m-2)
 COLD, WARM = 100.0, 250.0
 WHEN = datetime(2005, 7, 18, 12, 0)
+GRID = 0.5
 
 LATS = np.array([0.0, 0.5, 1.0, 1.5, 2.0])
 LONS = np.array([10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5])          # regional: no seam
@@ -41,7 +42,7 @@ def frame(cold_cells, lats=LATS, lons=LONS, precip=None, area=None, lwtup=None):
         {"LWTUP": (("time", "lat", "lon"), lwtup[None]), "PRECTOT": (("time", "lat", "lon"), precip[None])},
         coords={"time": [np.datetime64(WHEN)], "lat": lats, "lon": lons},
     )
-    return process_frame(ds, WHEN, THRESHOLD, area)
+    return process_frame(ds, WHEN, THRESHOLD, area, GRID)
 
 
 def test_no_cold_cells_gives_no_storms():
@@ -52,7 +53,7 @@ def test_time_not_in_file_gives_no_storms():
     ds = xr.Dataset({"LWTUP": (("time", "lat", "lon"), np.full((1, 5, 8), COLD)),
                      "PRECTOT": (("time", "lat", "lon"), np.zeros((1, 5, 8)))},
                     coords={"time": [np.datetime64(WHEN)], "lat": LATS, "lon": LONS})
-    assert process_frame(ds, datetime(2005, 7, 18, 13, 0), THRESHOLD, np.ones((5, 8))) == []
+    assert process_frame(ds, datetime(2005, 7, 18, 13, 0), THRESHOLD, np.ones((5, 8)), GRID) == []
 
 
 def test_aware_times_are_converted_to_utc():
@@ -61,8 +62,9 @@ def test_aware_times_are_converted_to_utc():
                     coords={"time": [np.datetime64(WHEN)], "lat": LATS, "lon": LONS})
     seven_hours_behind = timezone(timedelta(hours=-7))
     local = (WHEN - timedelta(hours=7)).replace(tzinfo=seven_hours_behind)     # the same instant as WHEN
-    (s,) = process_frame(ds, local, THRESHOLD, np.ones((5, 8)))
+    (s,) = process_frame(ds, local, THRESHOLD, np.ones((5, 8)), GRID)
     assert s["time"] == "2005-07-18 12:00"
+    assert s["app_id"].startswith("200507181200_")
 
 
 def test_cold_rule_is_strictly_below_the_threshold():
@@ -108,8 +110,25 @@ def test_storm_attributes():
     assert s["centroid_y"] == pytest.approx((0.5 * 2 + 0.5 * 2 + 1.0 * 3) / 7, abs=1e-4)
     assert s["crosses_antimeridian"] is False
     assert s["time"] == "2005-07-18 12:00"
-    # the cells' edges are halfway between the cell centers
+    # the cells' edges are half a grid step from the cell centers
     assert wkt.loads(s["bbox_geometry"]).bounds == pytest.approx((10.25, 0.25, 11.25, 1.25))
+
+
+def test_cells_without_precipitation_are_left_out():
+    precip = np.zeros((5, 8)); precip[1, 1], precip[1, 2] = 4.0, np.nan
+    area = np.full((5, 8), 2.0)
+    (s,) = frame([(1, 1), (1, 2)], precip=precip, area=area)
+    assert s["Average_Precipitation"] == pytest.approx(4.0)
+    assert s["Max_Precipitation"] == pytest.approx(4.0)
+    assert s["Total_Weighted_Precipitation"] == pytest.approx(4.0 * 2)
+    assert s["area"] == pytest.approx(2 * 2)                               # the area counts every cell
+
+
+def test_a_storm_without_precipitation_values_gets_nan():
+    precip = np.full((5, 8), np.nan)
+    (s,) = frame([(1, 1), (1, 2)], precip=precip)
+    assert np.isnan(s["Average_Precipitation"]) and np.isnan(s["Max_Precipitation"])
+    assert np.isnan(s["Total_Weighted_Precipitation"])
 
 
 def test_app_id_is_time_plus_hash_of_cells():
@@ -166,11 +185,72 @@ def test_cell_centered_on_the_seam_crosses_it():
     assert all_bounds(boxes) == pytest.approx([179.75, 0.25, 180.0, 0.75, -180.0, 0.25, -179.75, 0.75])
 
 
-def test_bbox_of_a_storm_touching_itself_at_a_corner_is_one_rectangle():
-    geometry = MultiPolygon([box(10, 0, 11, 1), box(11, 1, 12, 2)])
-    text, crosses = bbox_wkt(geometry)
-    assert not crosses and wkt.loads(text).geom_type == "Polygon"
-    assert wkt.loads(text).bounds == (10, 0, 12, 2)
+def test_cells_meeting_at_the_seam_cross_it():
+    # cells centered at -179.75 and 179.75: edges at exactly -180 and +180
+    assert crosses_antimeridian(np.array([-179.75, 179.75]), GRID)
+    assert not crosses_antimeridian(np.array([-179.75, -179.25]), GRID)  # touches -180 from one side only
+
+
+def test_bbox_of_a_storm_away_from_the_seam_is_one_rectangle():
+    box = wkt.loads(build_bbox_wkt(np.array([1.0, 2.0]), np.array([10.0, 11.5]), GRID, spans_seam=False))
+    assert box.geom_type == "Polygon"
+    assert box.bounds == pytest.approx((9.75, 0.75, 11.75, 2.25))
+
+
+def test_bbox_latitudes_stay_within_the_poles():
+    box = wkt.loads(build_bbox_wkt(np.array([-90.0, 90.0]), np.array([10.0]), GRID, spans_seam=False))
+    assert box.bounds == pytest.approx((9.75, -90.0, 10.25, 90.0))
+
+
+def test_bbox_sides_of_the_seam_have_their_own_latitudes():
+    # a cell straddling -180 (row 1) and a cell near +180 two rows up: each side its own rows
+    text = build_bbox_wkt(np.array([0.5, 1.5]), np.array([-180.0, 179.5]), GRID, spans_seam=True)
+    assert all_bounds(wkt.loads(text)) == pytest.approx([179.25, 0.25, 180.0, 1.75,
+                                                         -180.0, 0.25, -179.75, 0.75])
+
+
+# ---- Joining labels across the +/-180 seam (merge_antimeridian_labels) ----
+# Labels as scipy.ndimage.label gives them on a flat grid: the first and last columns are
+# neighbours across the antimeridian, rows within one of each other included (8-neighbourhood).
+
+def test_labels_touching_across_the_seam_become_one():
+    labels = np.array([[0, 0, 0, 0],
+                       [1, 0, 0, 2],
+                       [0, 0, 0, 0]])
+    merged, n = merge_antimeridian_labels(labels, 2)
+    assert n == 1 and merged[1, 0] == merged[1, 3] == 1
+
+
+def test_diagonal_neighbours_across_the_seam_count():
+    merged, n = merge_antimeridian_labels(np.array([[1, 0, 0, 0],
+                                                    [0, 0, 0, 2]]), 2)
+    assert n == 1
+
+
+def test_labels_two_rows_apart_stay_separate():
+    labels = np.array([[1, 0, 3, 0],
+                       [0, 0, 0, 0],
+                       [0, 0, 0, 2]])
+    merged, n = merge_antimeridian_labels(labels, 3)
+    assert n == 3 and merged.tolist() == labels.tolist()
+
+
+def test_merges_chain_through_the_seam_and_labels_have_no_gaps():
+    # 2 (east, rows 0-1) touches 1 (west, row 0) and 3 (west, row 2, diagonally): one storm.
+    # 4 is away from the seam and stays alone; the result is labelled 1..n without gaps.
+    labels = np.array([[1, 0, 0, 2],
+                       [0, 4, 0, 2],
+                       [3, 0, 0, 0]])
+    merged, n = merge_antimeridian_labels(labels, 4)
+    assert n == 2
+    assert merged[0, 0] == merged[0, 3] == merged[1, 3] == merged[2, 0] == 1
+    assert merged[1, 1] == 2
+
+
+def test_no_storms_is_returned_unchanged():
+    labels = np.zeros((2, 3), dtype=int)
+    merged, n = merge_antimeridian_labels(labels, 0)
+    assert n == 0 and merged is labels
 
 
 # ---- Several time steps from a data file (process_frame_chunk, run_node_generation) ----
@@ -191,9 +271,9 @@ def test_a_chunk_of_time_steps_gives_the_storms_of_each_frame(tmp_path):
     path = tmp_path / "met.nc"
     write_data_file(path, {0: [(1, 1)], 1: [(1, 1), (3, 5)]})
     times, area = [WHEN, WHEN + timedelta(hours=1)], np.ones((LATS.size, LONS.size))
-    chunk = process_frame_chunk(times, str(path), THRESHOLD, area)
+    chunk = process_frame_chunk(times, str(path), THRESHOLD, area, GRID)
     with xr.open_dataset(path) as ds:
-        one_by_one = [s for t in times for s in process_frame(ds, t, THRESHOLD, area)]
+        one_by_one = [s for t in times for s in process_frame(ds, t, THRESHOLD, area, GRID)]
     assert len(chunk) == 3 and chunk == one_by_one
 
 
@@ -201,8 +281,20 @@ def test_two_workers_find_the_same_storms_as_one(tmp_path):
     path = tmp_path / "met.nc"
     write_data_file(path, {0: [(1, 1)], 1: [(1, 1), (3, 5)], 2: [(0, 7)], 3: []})
     start, end = (t.replace(tzinfo=timezone.utc) for t in (WHEN, WHEN + timedelta(hours=3)))
-    settings = dict(met_path=str(path), lwtup_threshold=THRESHOLD, const_area=np.ones((LATS.size, LONS.size)))
+    settings = dict(met_path=str(path), lwtup_threshold=THRESHOLD, const_area=np.ones((LATS.size, LONS.size)),
+                    grid_size=GRID)
     one = run_node_generation(start, end, 1, **settings)
     two = run_node_generation(start, end, 2, **settings)
     key = lambda s: (str(s["time"]), s["cluster_id"])
     assert len(one) == 4 and sorted(one, key=key) == sorted(two, key=key)
+
+
+def test_naive_and_aware_windows_find_the_same_storms(tmp_path):
+    path = tmp_path / "met.nc"
+    write_data_file(path, {0: [(1, 1)], 1: [(3, 5)]})
+    settings = dict(met_path=str(path), lwtup_threshold=THRESHOLD, const_area=np.ones((LATS.size, LONS.size)),
+                    grid_size=GRID)
+    naive = run_node_generation(WHEN, WHEN + timedelta(hours=1), 1, **settings)
+    aware = run_node_generation(*(t.replace(tzinfo=timezone.utc) for t in (WHEN, WHEN + timedelta(hours=1))),
+                                1, **settings)
+    assert len(naive) == 2 and naive == aware

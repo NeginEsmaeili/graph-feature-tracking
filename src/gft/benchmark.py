@@ -85,14 +85,15 @@ def get_times_to_process(start: datetime, end: datetime, met_path: str) -> list[
 
 
 def count_clusters_in_time_chunk(times_chunk: list[datetime], return_full_records: bool = False, *,
-                                 met_path: str, lwtup_threshold: float, const_area: np.ndarray) -> dict:
+                                 met_path: str, lwtup_threshold: float, const_area: np.ndarray,
+                                 grid_size: float) -> dict:
     """
     Benchmark worker: runs the pipeline's Stage 1 worker (process_frame_chunk
     in src/gft/stage1.py) on one chunk of time steps, but returns only the number
     of clusters found (the records themselves only if return_full_records),
     so the timing excludes sending results back.
     """
-    records = process_frame_chunk(list(times_chunk), met_path, lwtup_threshold, const_area)
+    records = process_frame_chunk(list(times_chunk), met_path, lwtup_threshold, const_area, grid_size)
 
     return {
         "n_time_steps": len(times_chunk),
@@ -122,7 +123,7 @@ def make_time_chunks(times_to_process: list[datetime], n_jobs: int, method: str,
 
 
 def run_stage1_compute_only(start: datetime, end: datetime, n_jobs: int, method: str, *, met_path: str,
-                            lwtup_threshold: float, const_area: np.ndarray,
+                            lwtup_threshold: float, const_area: np.ndarray, grid_size: float,
                             medium_time_steps_per_task: int, return_full_records: bool) -> dict:
     """One timed run of Stage 1's computation (reading the data file and finding storms; no Neo4j)
     with n_jobs workers and one chunking method. Returns runtime_sec, throughput_steps_per_sec,
@@ -140,7 +141,7 @@ def run_stage1_compute_only(start: datetime, end: datetime, n_jobs: int, method:
     chunk_sizes = [len(chunk) for chunk in chunks]
 
     worker_settings = dict(
-        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area,
+        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area, grid_size=grid_size,
     )
 
     start_time = time.perf_counter()
@@ -204,7 +205,7 @@ def run_stage1_parallelization_experiment(*, met_path: str, const_path: str, lwt
     print(f"CONST_AREA computed analytically: {const_area.shape}")
 
     run_settings = dict(
-        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area,
+        met_path=met_path, lwtup_threshold=lwtup_threshold, const_area=const_area, grid_size=grid_size,
         medium_time_steps_per_task=medium_time_steps_per_task, return_full_records=return_full_records,
     )
 
