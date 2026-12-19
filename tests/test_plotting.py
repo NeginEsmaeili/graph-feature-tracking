@@ -1,11 +1,11 @@
-"""Lineage figure (src/plotting.py) -- how names are drawn.
+"""Lineage figure (src/gft/plotting.py) -- how names are drawn.
 
 A Global_ID longer than the label limit is drawn as its start and end joined by "…",
 exactly as many characters as the limit; shorter names are drawn unchanged.
 """
 from datetime import datetime, timedelta
 
-from src.plotting import LineagePlotterEnhanced, short_label
+from gft.plotting import LineagePlotterEnhanced, short_label
 
 
 def test_short_names_are_drawn_unchanged():

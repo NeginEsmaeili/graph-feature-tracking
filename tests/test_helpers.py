@@ -1,6 +1,6 @@
-"""Helpers used by the experiments: work splitting and statistics (src/benchmark.py),
-storage counting and the comparison databases (src/storage.py), query timing (src/query_runtime.py), time parsing
-(src/neo4j_client.py) and edge-type grouping in the lineage figure (src/plotting.py)."""
+"""Helpers used by the experiments: work splitting and statistics (src/gft/benchmark.py),
+storage counting and the comparison databases (src/gft/storage.py), query timing (src/gft/query_runtime.py), time parsing
+(src/gft/neo4j_client.py) and edge-type grouping in the lineage figure (src/gft/plotting.py)."""
 from datetime import datetime, timedelta
 
 import neo4j
@@ -8,16 +8,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import src.stage1
-import src.storage
-from src.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_stage1_analysis_run_table,
+import gft.stage1
+import gft.storage
+from gft.benchmark import (COARSE_GRAINED, FINE_GRAINED, MEDIUM_GRAINED, build_stage1_analysis_run_table,
                            build_stage1_summary_table, build_time_pairs, build_whole_stage_summary,
                            get_best_methods, make_pair_chunks, make_root_chunks, make_time_chunks, mean_se,
                            standard_error)
-from src.neo4j_client import parse_time
-from src.plotting import get_display_type
-from src.query_runtime import median_query_time
-from src.storage import (build_storage_comparison_databases, check_comparison_databases, database_store_bytes,
+from gft.neo4j_client import parse_time
+from gft.plotting import get_display_type
+from gft.query_runtime import median_query_time
+from gft.storage import (build_storage_comparison_databases, check_comparison_databases, database_store_bytes,
                          folder_size_bytes, humanize_bytes, property_payload, run_storage_experiment)
 
 
@@ -140,7 +140,7 @@ COMPARISON = dict(neo4j_uri="bolt://x", neo4j_user="u", neo4j_password="p", n_jo
 def test_comparison_databases_are_deleted_and_recreated_on_every_run(monkeypatch):
     fake = FakeGraphDatabase()
     monkeypatch.setattr(neo4j, "GraphDatabase", fake)
-    monkeypatch.setattr(src.stage1, "run_object_identification",
+    monkeypatch.setattr(gft.stage1, "run_object_identification",
                         lambda start, end, database, **kw: fake.queries.append((database, "Stage 1")))
     build_storage_comparison_databases(datetime(2005, 7, 18), datetime(2005, 7, 19), empty_db="empty",
                                        nodes_db="nodes", protected_databases=["full"], **COMPARISON)
@@ -181,7 +181,7 @@ def test_storage_experiment_checkpoints_and_checks_before_measuring(monkeypatch,
 
         def close(self):
             pass
-    monkeypatch.setattr(src.storage, "Neo4jClient", FakeClient)
+    monkeypatch.setattr(gft.storage, "Neo4jClient", FakeClient)
     raw = tmp_path / "raw.nc4"
     raw.write_bytes(b"0")
     with pytest.raises(ValueError, match="nodes holds 0 nodes"):
@@ -263,7 +263,7 @@ def test_experiment_3_plots_are_saved_as_png_and_pdf(tmp_path, monkeypatch):
     # With a folder, every plot is also saved there as PNG and PDF, named after what it shows;
     # without one, nothing is written. (plt.show does nothing here: no window.)
     import matplotlib.pyplot as plt
-    from src import benchmark
+    from gft import benchmark
     plt.switch_backend("Agg")
     monkeypatch.setattr(plt, "show", lambda: None)
     folder = tmp_path / "figures"
@@ -292,7 +292,7 @@ def test_experiment_3_plots_are_saved_as_png_and_pdf(tmp_path, monkeypatch):
 def test_only_the_named_experiment_3_plots_are_saved(tmp_path, monkeypatch):
     # The notebook names the paper's figures (save_names): only those are saved; every plot is still shown.
     import matplotlib.pyplot as plt
-    from src import benchmark
+    from gft import benchmark
     plt.switch_backend("Agg")
     shown = []
     monkeypatch.setattr(plt, "show", lambda: shown.append(1))
@@ -312,7 +312,7 @@ def test_only_the_named_experiment_3_plots_are_saved(tmp_path, monkeypatch):
 
 
 def test_stage3_summary_table_gives_back_the_same_summary():
-    from src import benchmark
+    from gft import benchmark
     summary = {"fine": {"rt": (np.array([0.2, 0.9]), np.array([0.01, 0.05])),
                         "sp": (np.array([1.0, 0.22]), np.array([0.0, 0.02])),
                         "ef": (np.array([1.0, 0.11]), np.array([0.0, 0.01])),
@@ -329,7 +329,7 @@ def test_experiment_3_figures_redrawn_from_the_saved_tables_are_the_same(tmp_pat
     # The CSV tables give back exactly the figures the experiment drew (same PNG bytes), so a
     # figure can be redrawn without rerunning the experiment; without a folder nothing is saved.
     import matplotlib.pyplot as plt
-    from src import benchmark
+    from gft import benchmark
     plt.switch_backend("Agg")
     monkeypatch.setattr(plt, "show", lambda: None)
     runs = pd.DataFrame([stage1_run("sequential_baseline", 1, 1, 10.0), stage1_run("sequential_baseline", 1, 2, 30.0),

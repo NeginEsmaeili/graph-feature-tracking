@@ -1,4 +1,4 @@
-"""Grid-cell areas (src/area.py) and great-circle distance / velocity (src/geo_utils.py).
+"""Grid-cell areas (src/gft/area.py) and great-circle distance / velocity (src/gft/geo_utils.py).
 
 Known answers from spherical geometry: the area of a latitude band between phi1 and
 phi2 is 2 pi R^2 (sin phi2 - sin phi1); one degree of latitude is R pi / 180 long.
@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from src.area import analytic_cell_area_by_row, build_cell_area_weights
-from src.geo_utils import compute_velocity_kph, haversine_km
+from gft.area import analytic_cell_area_by_row, build_cell_area_weights
+from gft.geo_utils import compute_velocity_kph, haversine_km
 
 R_AREA = 6371008.8      # Earth radius used by analytic_cell_area_by_row (m)
 R_DIST = 6371.0         # Earth radius used by haversine_km (km)

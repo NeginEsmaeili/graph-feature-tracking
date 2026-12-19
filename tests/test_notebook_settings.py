@@ -1,5 +1,5 @@
 """Every notebook runs the pipeline and the experiments with the shared settings in
-src/settings.py (time window, thresholds, the pipeline's workers and batch sizes), so a value
+src/gft/settings.py (time window, thresholds, the pipeline's workers and batch sizes), so a value
 changed there reaches every notebook, and the notebooks that rebuild the graph use exactly the
 production settings. Reads the notebooks themselves (no stage is run, no database or data file
 is touched): their cells are run with the stage and experiment functions replaced by recorders.
@@ -10,16 +10,16 @@ from pathlib import Path
 
 import pytest
 
-import src.benchmark
-import src.stage1
-import src.stage2
-import src.stage3
-from src import settings
+import gft.benchmark
+import gft.stage1
+import gft.stage2
+import gft.stage3
+from gft import settings
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-CONNECTION = {"neo4j_uri", "neo4j_user", "neo4j_password", "database"}
+CONNECTION = {"neo4j_uri", "neo4j_user", "neo4j_password", "database", "store"}
 
-# What the production notebook must take from src/settings.py, per stage.
+# What the production notebook must take from gft/settings.py, per stage.
 SHARED = {
     "run_object_identification": dict(lwtup_threshold=settings.LWTUP_THRESHOLD, grid_size=settings.GRID_SIZE,
                        n_jobs=settings.STAGE1_N_JOBS, batch_size=settings.STAGE1_BATCH_SIZE),
@@ -71,8 +71,8 @@ def fake_environment(monkeypatch, tmp_path):
 @pytest.fixture
 def production(fake_environment, monkeypatch):
     """Settings the production notebook passes to the three stage functions."""
-    calls = recorders(monkeypatch, [(src.stage1, "run_object_identification"), (src.stage2, "run_event_association"),
-                                    (src.stage3, "run_lineage_assignment")])
+    calls = recorders(monkeypatch, [(gft.stage1, "run_object_identification"), (gft.stage2, "run_event_association"),
+                                    (gft.stage3, "run_lineage_assignment")])
     path, cells = code_cells("GFT Stable pipeline Final.ipynb")
     ns = {"__name__": "__main__"}
     stage_cells = [c for c in cells if any(f"import {name}" in c for name in SHARED)
@@ -114,7 +114,7 @@ def test_experiment_3_uses_the_shared_settings(production, monkeypatch):
     _, _, stages = production
     names = ["run_stage1_parallelization_experiment", "run_stage2_parallelization_experiment",
              "run_whole_stage_scaling_experiment"]
-    calls = recorders(monkeypatch, [(src.benchmark, n) for n in names])
+    calls = recorders(monkeypatch, [(gft.benchmark, n) for n in names])
     path, cells = code_cells("GFT Experiment 3.ipynb")
     run_cells(path, [c for c in cells if any(n + "(" in c for n in names)], {"__name__": "__main__"})
     assert set(calls) == set(names)

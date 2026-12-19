@@ -18,14 +18,15 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING
 
-from neo4j import GraphDatabase, READ_ACCESS
-
-from src.stage1 import run_object_identification
-from src.stage2 import run_event_association
-from src.stage3 import run_lineage_assignment
+from gft.neo4j_client import graph_database
+from gft.stage1 import run_object_identification
+from gft.stage2 import run_event_association
+from gft.stage3 import run_lineage_assignment
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from gft.graph.store import GraphStore, StoreSpec
 
     from neo4j import Driver
 
@@ -47,7 +48,7 @@ def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user:
     conn = dict(neo4j_uri=neo4j_uri, neo4j_user=neo4j_user, neo4j_password=neo4j_password, database=database)
 
     if recreate_database:
-        driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+        driver = graph_database().driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
         try:
             with driver.session(database="system") as s:
                 s.run(f"DROP DATABASE {database} IF EXISTS WAIT").consume()
@@ -72,7 +73,7 @@ def rebuild_graph(start: datetime, end: datetime, *, neo4j_uri: str, neo4j_user:
 
 def _read_graph_properties(driver: Driver, database: str) -> tuple[dict[str, dict], dict[tuple[str, str], dict]]:
     """{app_id: node properties} and {(parent app_id, child app_id): edge properties}."""
-    with driver.session(database=database, default_access_mode=READ_ACCESS) as s:
+    with driver.session(database=database, default_access_mode="READ") as s:
         nodes = {r["k"]: r["p"] for r in s.run(
             "MATCH (n:ClusterRaw) RETURN n.app_id AS k, properties(n) AS p")}
         edges = {(r["a"], r["b"]): r["p"] for r in s.run(
@@ -102,7 +103,7 @@ def compare_graphs(new_db: str, reference_db: str, *, neo4j_uri: str, neo4j_user
     """Compares every storm object (by app_id) and every edge (by parent and child app_id),
     with all their properties, between new_db and reference_db. Read only. Prints a report
     and returns True if the two graphs are identical."""
-    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    driver = graph_database().driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
     try:
         new_nodes, new_edges = _read_graph_properties(driver, new_db)
         ref_nodes, ref_edges = _read_graph_properties(driver, reference_db)
@@ -122,4 +123,31 @@ def compare_graphs(new_db: str, reference_db: str, *, neo4j_uri: str, neo4j_user
 
     logger.info("\nRESULT: " + (f"{new_db} is IDENTICAL to {reference_db}" if identical
                                 else f"{new_db} DIFFERS from {reference_db} -- see above"))
+    return identical
+
+
+def compare_stores(new: StoreSpec | GraphStore, reference: StoreSpec | GraphStore, *,
+                   new_name: str = "new", reference_name: str = "reference") -> bool:
+    """Compares every node (by node_id) and every edge (by parent and child), with all their
+    columns, between two graph stores of any kind (gft.graph: Neo4j, Parquet, in memory); for
+    example a Parquet copy of the reference graph with the Neo4j original. Read only. Prints a
+    report and returns True if the two graphs are identical."""
+    from gft.graph.convert import compare_tables  # pylint: disable=import-outside-toplevel
+    from gft.graph.store import using_store  # pylint: disable=import-outside-toplevel
+
+    tables = []
+    for spec in (new, reference):
+        with using_store(spec) as store:
+            tables.append((store.read_nodes(), store.read_edges()))
+    report = compare_tables(tables[0], tables[1])
+
+    for kind in ("nodes", "edges"):
+        r = report[kind]
+        logger.info(f"{kind}: compared {r['n_compared']:,}  only in {new_name}={r['n_only_new']:,}  "
+                    f"only in {reference_name}={r['n_only_reference']:,}")
+        differ = {c: d["count"] for c, d in r["differ"].items()}
+        logger.info(f"   columns that differ on matching {kind}: {differ if differ else 'none'}")
+    identical = report["identical"]
+    logger.info("\nRESULT: " + (f"{new_name} is IDENTICAL to {reference_name}" if identical
+                                else f"{new_name} DIFFERS from {reference_name} -- see above"))
     return identical

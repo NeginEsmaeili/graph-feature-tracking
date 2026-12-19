@@ -1,4 +1,4 @@
-"""Stage 3 -- lineage assignment and ages (src/stage3.py).
+"""Stage 3 -- lineage assignment and ages (src/gft/stage3.py).
 
 Small made-up temporal graphs whose lineage labels follow from the rules:
 each storm with no parent starts a new lineage (Root_ID = Global_ID = next number, in
@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from src.stage3 import _root_int, assign_lineage, compute_ages_for_chunk, group_by_root, make_coarse_chunks
+from gft.stage3 import _root_int, assign_lineage, compute_ages_for_chunk, group_by_root, make_coarse_chunks
 
 T0 = datetime(2005, 7, 18, 20, 30)
 
@@ -73,6 +73,29 @@ def test_split_suffix_tie_on_distance_goes_by_longitude():
     gid, _ = labels({"p": (0, 0, 0), "east": (1, 1, 0), "west": (1, -1, 0)},
                     [("p", "east", "Split"), ("p", "west", "Split")])
     assert gid["west"] == "1A" and gid["east"] == "1B"
+
+
+def test_split_suffix_distances_within_a_millimeter_are_tied():
+    # East is nearer by about 0.1 micrometer (as rounding can make one of mirrored children):
+    # still a tie, so west comes first. Nearer by about 11 mm, east comes first.
+    edges = [("p", "east", "Split"), ("p", "west", "Split")]
+    gid, _ = labels({"p": (0, 0, 0), "east": (1, 1 - 1e-12, 0), "west": (1, -1, 0)}, edges)
+    assert gid["west"] == "1A" and gid["east"] == "1B"
+    gid, _ = labels({"p": (0, 0, 0), "east": (1, 1 - 1e-7, 0), "west": (1, -1, 0)}, edges)
+    assert gid["east"] == "1A" and gid["west"] == "1B"
+
+
+def test_split_merge_tie_on_distance_takes_the_westernmost_split_parent():
+    # Two split parents of lineage 1, as near the child (the east one by 0.1 micrometer):
+    # the westernmost gives the suffixed name, the other is appended.
+    nodes = {"r": (0, 0, 0), "pe": (1, 1 - 1e-12, 0), "pw": (1, -1, 0), "q": (1, 0, 5), "c": (2, 0, 0)}
+    edges = [("r", "pe", "Split"), ("r", "pw", "Split"), ("r", "q", "Split"),
+             ("pe", "c", "Split/Merged"), ("pw", "c", "Split/Merged"),
+             ("pe", "x", "Split"), ("pw", "y", "Split")]
+    nodes.update({"x": (2, 5, 0), "y": (2, -5, 0)})
+    gid, rid = labels(nodes, edges)
+    assert gid["pw"] == "1A" and gid["pe"] == "1B"
+    assert gid["c"].startswith("1AA-") and gid["c"].endswith("1B") and rid["c"] == "1"
 
 
 def test_merge_takes_the_lineage_that_started_earliest():
@@ -178,7 +201,7 @@ def figure_2_part(keep):
 
 
 def test_labels_rebuilt_from_stored_root_ids_match_stage_3():
-    # How the full names are rebuilt from the graph (src/plotting.py, full_names): storm "h"
+    # How the full names are rebuilt from the graph (src/gft/plotting.py, full_names): storm "h"
     # and its ancestors only, lineage starts labelled by their stored Root_ID.
     full_gid, full_rid = labels(FIG2_NODES, FIG2_EDGES)
     keep = ["a", "b", "e", "c", "x", "h"]

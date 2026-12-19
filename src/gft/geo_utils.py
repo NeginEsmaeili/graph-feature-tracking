@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance (km) between two points given in degrees, on a sphere of
     radius 6371 km (haversine formula)."""
-    R = 6371.0   # src/area.py uses 6,371.0088 km (IUGG mean radius) for the cell areas; the
+    R = 6371.0   # src/gft/area.py uses 6,371.0088 km (IUGG mean radius) for the cell areas; the
     #              0.00014% difference is far below the velocities' precision, and changing R
     #              here would change every stored velocity, so it is kept.
     dlat = radians(lat2 - lat1)

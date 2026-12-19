@@ -2,8 +2,8 @@
 Progress messages of the pipeline: Python logging instead of print, so they can be turned up or
 down without changing the code (Grogan, 5 Oct).
 
-Each module logs to its own logger (logging.getLogger(__name__), for example "src.stage1"). A
-notebook calls setup_logging() once, in its Settings cell, with LOG_LEVEL from src/settings.py:
+Each module logs to its own logger (logging.getLogger(__name__), for example "gft.stage1"). A
+notebook calls setup_logging() once, in its Settings cell, with LOG_LEVEL from gft/settings.py:
   "INFO"     the usual progress and summary lines (default)
   "DEBUG"    also details such as one line per worker task
   "WARNING"  only warnings and errors
@@ -31,9 +31,9 @@ class _StdoutHandler(logging.StreamHandler):
 
 
 def setup_logging(level: str | int = "INFO") -> None:
-    """Shows the messages of every module under "src" at `level` and above, as plain text on
+    """Shows the messages of every module under "gft" at `level` and above, as plain text on
     standard output. Calling it again only changes the level (no message is printed twice)."""
-    logger = logging.getLogger("src")
+    logger = logging.getLogger("gft")
     logger.setLevel(level)
     if not any(h.get_name() == _HANDLER_NAME for h in logger.handlers):
         handler = _StdoutHandler()
