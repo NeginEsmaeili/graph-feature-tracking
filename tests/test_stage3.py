@@ -75,6 +75,29 @@ def test_split_suffix_tie_on_distance_goes_by_longitude():
     assert gid["west"] == "1A" and gid["east"] == "1B"
 
 
+def test_split_suffix_distances_within_a_millimeter_are_tied():
+    # East is nearer by about 0.1 micrometer (as rounding can make one of mirrored children):
+    # still a tie, so west comes first. Nearer by about 11 mm, east comes first.
+    edges = [("p", "east", "Split"), ("p", "west", "Split")]
+    gid, _ = labels({"p": (0, 0, 0), "east": (1, 1 - 1e-12, 0), "west": (1, -1, 0)}, edges)
+    assert gid["west"] == "1A" and gid["east"] == "1B"
+    gid, _ = labels({"p": (0, 0, 0), "east": (1, 1 - 1e-7, 0), "west": (1, -1, 0)}, edges)
+    assert gid["east"] == "1A" and gid["west"] == "1B"
+
+
+def test_split_merge_tie_on_distance_takes_the_westernmost_split_parent():
+    # Two split parents of lineage 1, as near the child (the east one by 0.1 micrometer):
+    # the westernmost gives the suffixed name, the other is appended.
+    nodes = {"r": (0, 0, 0), "pe": (1, 1 - 1e-12, 0), "pw": (1, -1, 0), "q": (1, 0, 5), "c": (2, 0, 0)}
+    edges = [("r", "pe", "Split"), ("r", "pw", "Split"), ("r", "q", "Split"),
+             ("pe", "c", "Split/Merged"), ("pw", "c", "Split/Merged"),
+             ("pe", "x", "Split"), ("pw", "y", "Split")]
+    nodes.update({"x": (2, 5, 0), "y": (2, -5, 0)})
+    gid, rid = labels(nodes, edges)
+    assert gid["pw"] == "1A" and gid["pe"] == "1B"
+    assert gid["c"].startswith("1AA-") and gid["c"].endswith("1B") and rid["c"] == "1"
+
+
 def test_merge_takes_the_lineage_that_started_earliest():
     gid, rid = labels({"x": (0, 0, 0), "y": (1, 3, 0), "m": (2, 1, 0)},
                       [("x", "m", "Merged"), ("y", "m", "Merged")])

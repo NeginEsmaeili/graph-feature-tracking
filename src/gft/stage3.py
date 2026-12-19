@@ -45,6 +45,13 @@ logger = logging.getLogger(__name__)
 GLOBAL_ID_MAX_LENGTH = 1000
 SHORT_NAME_KEEP = 30        # characters kept at the start of a shortened name
 
+# Distances (km) this close are tied: of children split from one parent (or split parents of
+# one child) as near, the westernmost, then southernmost, comes first, however the last bit of
+# their distances rounds. Children mirrored about their parent are at exactly the same
+# distance, but haversine_km's rounding makes one or the other nearer on different machines.
+# 1e-6 km = 1 mm, as TAT-C's tatc.preprocess.lineages.
+DISTANCE_TIE_KM = 1e-6
+
 
 def _root_int(rid: str | int) -> int | float:
     """Leading integer of a Root_ID / Global_ID, for numeric tie-breaks."""
@@ -72,11 +79,12 @@ def assign_lineage(
       - no parent: a new lineage (the next number, as text) for both IDs;
       - one parent with a persistence edge: the parent's Root_ID and Global_ID;
       - one Split parent: the parent's Root_ID, and its Global_ID plus a suffix A, B, ...
-        by distance from the parent (nearest first; ties by longitude, then latitude);
+        by distance from the parent (nearest first; distances within DISTANCE_TIE_KM, 1 mm,
+        are tied, and go by longitude, then latitude);
       - several parents, none split (merge): the parents' Global_IDs joined with "-" (in
         text order); the Root_ID of the lineage that started earliest (tie: lowest number);
       - several parents, at least one split (split+merge): Root_ID chosen as for a merge;
-        the closest split parent of that lineage gives the suffixed Global_ID, and the
+        the closest split parent of that lineage (ties as for a split) gives the suffixed Global_ID, and the
         other parents' Global_IDs are appended after "-".
     max_name_length: a Global_ID that would be longer is saved shortened, as its first
     SHORT_NAME_KEEP characters + "...[n]" (n: a new number for each different long name, in
@@ -109,21 +117,34 @@ def assign_lineage(
             shortened[name] = f"{name[:SHORT_NAME_KEEP]}...[{len(shortened) + 1}]"
         return shortened[name]
 
-    # Split suffix: children ordered by distance from the parent; ties by longitude, then latitude.
+    def nearest_first(origin, others):
+        # others by distance from origin, nearest first; distances within DISTANCE_TIE_KM of the
+        # first of a tie are tied, and go by longitude, then latitude; unknown places last
+        inf = float("inf")
+        ocx, ocy = cx.get(origin), cy.get(origin)
+        places = []
+        for k in others:
+            kcx, kcy = cx.get(k), cy.get(k)
+            if None in (ocx, ocy, kcx, kcy):
+                places.append((inf, inf, inf))
+            else:
+                places.append((haversine_km(ocy, ocx, kcy, kcx), kcx, kcy))
+        keys, tie, first = {}, 0, None
+        for i in sorted(range(len(others)), key=lambda i: places[i][0]):
+            distance, kcx, kcy = places[i]
+            if first is None or distance - first > DISTANCE_TIE_KM:
+                tie, first = tie + 1, distance
+            keys[i] = (tie, kcx, kcy)
+        return [others[i] for i in sorted(keys, key=keys.get)]
+
+    # Split suffix: children ordered by distance from the parent (nearest_first).
     # Each parent's order is computed once (its children and their centroids do not change).
     suffix_position = {}     # parent -> {child: position in the order (its first, if listed twice)}
 
     def split_suffix(parent_pid, child_cid):
         if parent_pid not in suffix_position:
-            kids = children.get(parent_pid, [])
-            pcx, pcy = cx.get(parent_pid), cy.get(parent_pid)
-            def sort_key(k):
-                kcx, kcy = cx.get(k), cy.get(k)
-                if None in (pcx, pcy, kcx, kcy):
-                    return (float("inf"), float("inf"), float("inf"))
-                return (haversine_km(pcy, pcx, kcy, kcx), kcx, kcy)
             position = {}
-            for i, k in enumerate(sorted(kids, key=sort_key)):
+            for i, k in enumerate(nearest_first(parent_pid, children.get(parent_pid, []))):
                 position.setdefault(k, i)
             suffix_position[parent_pid] = position
         idx = suffix_position[parent_pid].get(child_cid)
@@ -213,13 +234,8 @@ def assign_lineage(
                     if sel is not None and str(p["rid"]) == str(sel)]
             if not cand:
                 cand = split_parents
-            def d(p):
-                pcx, pcy = cx.get(p["pid"]), cy.get(p["pid"])
-                ccx, ccy = cx.get(aid), cy.get(aid)
-                if None in (pcx, pcy, ccx, ccy):
-                    return float("inf")
-                return haversine_km(pcy, pcx, ccy, ccx)
-            best = min(cand, key=d)
+            nearest = nearest_first(aid, [p["pid"] for p in cand])[0]
+            best = next(p for p in cand if p["pid"] == nearest)
             suf = split_suffix(best["pid"], aid)
             left = f"{best['gid']}{suf}"
             merged = sorted({p["gid"] for p in pinfo if p["pid"] != best["pid"]})
